@@ -317,7 +317,6 @@ Schedule Horizon with **GitHub Actions** using the [daily workflow template](.gi
 | **Twitter / X** | User timelines + keyword searches (Apify) | Yes (top N replies) |
 | **GitHub** | User events & repo releases | — |
 | **OpenBB** | Financial company news by watchlist/provider | — |
-| **OSS Insight** | Trending open-source repositories | — |
 | **GDELT** | News matching a search query | — |
 | **Google News** | News search via RSS | — |
 
@@ -358,16 +357,6 @@ Horizon is an open-source project maintained in spare time. If you'd like to sup
 | [MCP Tools](src/mcp/README.md) | Tool reference for MCP-compatible clients |
 | [Agent Skill](docs/agent-skill.md) | Use an AI assistant to configure, run, customize, schedule, and extend Horizon |
 
-## Project Status
-
-Horizon already supports the full daily briefing loop: multi-source collection, profile-driven analysis and enrichment, deduplication, comment summaries, bilingual generation, GitHub Pages publishing, email delivery, webhook delivery, WeChat delivery, Docker deployment, MCP integration, and the setup wizard.
-
-Planned improvements:
-
-- More source types, such as Discord
-- Publish releases on GitHub
-- Publish the package to PyPI for `pip install`
-
 ## Community
 
 Join the Horizon user and developer QQ group to share sources, profiles, and deployment tips.
@@ -378,6 +367,13 @@ Join the Horizon user and developer QQ group to share sources, profiles, and dep
   <strong>QQ group: 1106121909</strong><br />
   Scan with QQ or search the group number to join.
 </p>
+
+### Community Projects
+
+Projects built around Horizon by its users, maintained by their own authors.
+
+- [MastHead](https://github.com/ianewsfr-a11y/masthead): a local web console for Horizon. Create and edit domains, run the pipeline stage by stage, and see why each story was kept, merged or dropped.
+- [Hovq](https://github.com/DEGSOL/HorizonManager): an Android companion for self-hosted Horizon. Connects to your VPS over SSH, installs Horizon on Ubuntu Server 24.04 LTS or Debian 12, manages sources and schedules, and notifies you when a new digest is ready.
 
 ## Contributing
 

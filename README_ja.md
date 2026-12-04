@@ -312,7 +312,6 @@ docker compose run --rm horizon [OPTIONS]
 | **Twitter / X** | ユーザーの投稿 + キーワード検索（Apify） | あり（上位N件の返信） |
 | **GitHub** | ユーザーイベント & リポジトリのリリース | — |
 | **OpenBB** | ウォッチリスト/プロバイダー別の企業金融ニュース | — |
-| **OSS Insight** | 注目のオープンソースリポジトリ | — |
 | **GDELT** | クエリに一致するニュース | — |
 | **Google News** | RSSによるニュース検索 | — |
 
@@ -353,16 +352,6 @@ Horizonは余暇に運営されているオープンソースプロジェクト�
 | [MCPツール](src/mcp/README.md) | MCP互換クライアント向けのツールリファレンス |
 | [Agent Skill](docs/agent-skill.md) | AIアシスタントによるHorizonの設定、実行、カスタマイズ、定期配信、拡張 |
 
-## プロジェクトの状況
-
-Horizonはすでに日次ブリーフィングの全ループをサポートしています。マルチソース収集、プロファイル駆動の分析とエンリッチ、重複排除、コメント要約、2言語生成、GitHub Pages公開、メール配信、webhook配信、WeChat配信、Dockerデプロイ、MCP統合、セットアップウィザードです。
-
-予定している改善:
-
-- Discordなど、より多くの情報源タイプ
-- GitHubでのリリース公開
-- `pip install`用にPyPIへパッケージを公開
-
 ## コミュニティ
 
 Horizonのユーザー・開発者向けQQグループで、情報源やプロファイル、導入のヒントを共有しましょう。
@@ -373,6 +362,13 @@ Horizonのユーザー・開発者向けQQグループで、情報源やプロ�
   <strong>QQグループ番号：1106121909</strong><br />
   QQでスキャンするか、グループ番号を検索して参加できます。
 </p>
+
+### コミュニティプロジェクト
+
+Horizon のユーザーが Horizon を中心に作ったプロジェクトです。各作者がメンテナンスしています。
+
+- [MastHead](https://github.com/ianewsfr-a11y/masthead)：Horizon のローカル Web コンソール。ドメインの作成と編集、パイプラインの段階的な実行、各記事が残された・統合された・除外された理由の確認ができます。
+- [Hovq](https://github.com/DEGSOL/HorizonManager)：セルフホスト版 Horizon 向けの Android クライアント。SSH で VPS に接続し、Ubuntu Server 24.04 LTS または Debian 12 への Horizon のインストール、情報源とスケジュールの管理、日報の閲覧ができ、新しい日報の準備ができると通知します。
 
 ## コントリビューション
 
