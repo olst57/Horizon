@@ -8,14 +8,16 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape
 
-from ._cli import add_data_dir_arguments, add_log_level_argument
-from .console_icons import get_icons
-from .logging_config import configure_logging
-from .storage.manager import ConfigError, StorageManager
+from . import __version__
+from .cli.arguments import add_data_dir_arguments, add_log_level_argument
+from .cli.icons import get_icons
+from .cli.logging import configure_logging
+from .models import AIProvider, configured_models
 from .orchestrator import HorizonOrchestrator
-from .collection_window import collection_hours
-from .models import AIProvider
+from .processing.collection_window import collection_hours
+from .storage.manager import ConfigError, StorageManager
 
 
 console = Console(stderr=True)
@@ -47,17 +49,16 @@ def _hours_argument(value: str) -> int:
 
 def main():
     """Main CLI entry point."""
-    configure_logging(console)
-    print_banner()
-    icons = get_icons()
-
     parser = argparse.ArgumentParser(description="Horizon - AI-Driven Information Aggregation System")
+    parser.add_argument("--version", action="version", version=f"Horizon {__version__}")
     parser.add_argument("--hours", type=_hours_argument, help="Force fetch from last N hours")
     add_data_dir_arguments(parser)
     add_log_level_argument(parser)
     args = parser.parse_args()
 
     configure_logging(console, level=args.log_level)
+    print_banner()
+    icons = get_icons()
 
     try:
         # Load environment variables from .env file
@@ -75,7 +76,7 @@ def main():
             console.print(
                 f"[bold red]{icons['error']} Configuration file not found![/bold red]\n"
             )
-            console.print(f"Expected config: [cyan]{storage.config_path}[/cyan]\n")
+            console.print(f"Expected config: [cyan]{escape(str(storage.config_path))}[/cyan]\n")
 
             example_path = data_dir / "config.example.json"
             if not example_path.exists():
@@ -85,31 +86,26 @@ def main():
                 if target_parent != Path("."):
                     console.print(
                         f"Create the destination directory:\n"
-                        f"  [cyan]mkdir -p {shlex.quote(str(target_parent))}[/cyan]\n"
+                        f"  [cyan]mkdir -p {escape(shlex.quote(str(target_parent)))}[/cyan]\n"
                     )
                 console.print(
                     f"Copy the example config and edit it:\n"
-                    f"  [cyan]cp {shlex.quote(str(example_path))} "
-                    f"{shlex.quote(str(storage.config_path))}[/cyan]\n"
+                    f"  [cyan]cp {escape(shlex.quote(str(example_path)))} "
+                    f"{escape(shlex.quote(str(storage.config_path)))}[/cyan]\n"
                 )
             if args.config is None and data_dir == Path("data"):
                 console.print(
                     "Or run [bold cyan]uv run horizon-wizard[/bold cyan] to launch the interactive setup wizard.\n"
                 )
             sys.exit(1)
-        except ConfigError as e:
+        except (ConfigError, OSError, UnicodeError) as e:
             console.print(
-                f"[bold red]{icons['error']} Error loading configuration: {e}[/bold red]"
-            )
-            sys.exit(1)
-        except Exception as e:
-            console.print(
-                f"[bold red]{icons['error']} Error loading configuration: {e}[/bold red]"
+                f"{icons['error']} Error loading configuration: {e}", style="bold red", markup=False
             )
             sys.exit(1)
 
         icons = get_icons(config.display.icon_style)
-        if config.ai.provider == AIProvider.OPENAI_CHATGPT:
+        if any(m.provider == AIProvider.OPENAI_CHATGPT for m in configured_models(config.ai)):
             from .ai.chatgpt_auth import MANAGE_USAGE_URL
             console.print(f"Using ChatGPT plan. Manage usage: {MANAGE_USAGE_URL}")
 
@@ -117,7 +113,7 @@ def main():
         try:
             window = collection_hours(config.collection.time_window_hours, args.hours)
         except ValueError as exc:
-            console.print(f"[bold red]{icons['error']} {exc}[/bold red]")
+            console.print(f"{icons['error']} {exc}", style="bold red", markup=False)
             sys.exit(2)
 
         orchestrator = HorizonOrchestrator(config, storage, console=console)
@@ -127,7 +123,7 @@ def main():
         console.print(f"\n[yellow]{icons['warning']} Interrupted by user[/yellow]")
         sys.exit(0)
     except Exception as e:
-        console.print(f"\n[bold red]{icons['error']} Fatal error: {e}[/bold red]")
+        console.print(f"\n{icons['error']} Fatal error: {e}", style="bold red", markup=False)
         console.print_exception()
         sys.exit(1)
 

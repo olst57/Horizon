@@ -1,7 +1,9 @@
 import base64
 import imaplib
+from email import message_from_bytes
 from email.mime.multipart import MIMEMultipart
-from unittest.mock import Mock
+from email.policy import default
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -75,14 +77,39 @@ def test_send_daily_summary_uses_smtp_username_when_configured(monkeypatch):
     config = _email_config(smtp_username="resend")
     manager = EmailManager(config)
 
-    manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
+    sent = manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
 
     smtp = FakeSMTP.instances[0]
+    assert sent == 1
     assert smtp.login_calls == [("resend", "secret")]
     assert len(smtp.messages) == 1
     assert isinstance(smtp.messages[0], MIMEMultipart)
     assert smtp.messages[0]["From"] == "Horizon Daily <noreply@example.com>"
     assert smtp.messages[0]["To"] == "user@example.com"
+
+
+def test_daily_summary_counts_only_accepted_recipients(monkeypatch):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    manager = EmailManager(_email_config())
+    smtp = FakeSMTP("smtp.example.com", 465)
+    smtp.send_message = Mock(side_effect=[None, OSError("rejected"), None])
+    monkeypatch.setattr(manager, "_open_smtp", lambda: smtp)
+
+    recipients = ["a@example.com", "b@example.com", "c@example.com"]
+    assert manager.send_daily_summary("# Hello", "Daily", recipients) == 2
+    assert smtp.send_message.call_count == 3
+
+
+def test_daily_summary_reports_zero_on_connection_failure_or_no_subscribers(monkeypatch):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    manager = EmailManager(_email_config())
+    connect = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(manager, "_open_smtp", connect)
+
+    assert manager.send_daily_summary("# Hello", "Daily", []) == 0
+    connect.assert_not_called()
+    assert manager.send_daily_summary("# Hello", "Daily", ["user@example.com"]) == 0
+    connect.assert_called_once()
 
 
 def test_send_daily_summary_falls_back_to_email_address_for_smtp_login(monkeypatch):
@@ -124,6 +151,47 @@ def test_open_smtp_closes_connection_when_starttls_fails(monkeypatch):
         EmailManager(_email_config(smtp_port=587))._open_smtp()
 
     assert FakeSMTP.instances[0].closed is True
+
+
+@pytest.mark.parametrize("language,rtl", [
+    ("ar", True), ("ar-SA", True), ("fa", True), ("he", True), ("ur", True), ("en", False), ("zh", False),
+])
+def test_send_daily_summary_lays_out_right_to_left_languages(monkeypatch, language, rtl):
+    from bs4 import BeautifulSoup
+
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
+    FakeSMTP.instances = []
+
+    EmailManager(_email_config()).send_daily_summary(
+        "# عنوان\n\nنص", "Daily", ["user@example.com"], language=language
+    )
+
+    part = FakeSMTP.instances[0].messages[0].get_payload()[1]
+    soup = BeautifulSoup(part.get_payload(decode=True).decode(), "html.parser")
+    wrapper = soup.select_one('div[dir="rtl"]')
+    assert (wrapper is not None) is rtl
+    if rtl:
+        assert wrapper["class"] == ["rtl"] and wrapper["lang"] == language
+        assert wrapper.h1.get_text() == "عنوان"
+        assert wrapper.select_one(".footer") is None
+    assert soup.select_one(".footer") is not None
+
+
+@pytest.mark.parametrize("imap_enabled", [True, False])
+def test_footer_explains_unsubscribing_only_when_horizon_reads_mail(monkeypatch, imap_enabled):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
+    FakeSMTP.instances = []
+
+    config = _email_config(imap_enabled=imap_enabled, unsubscribe_keyword="LEAVE")
+    EmailManager(config).send_daily_summary("# Daily", "Digest", ["reader@example.com"])
+
+    body = FakeSMTP.instances[0].messages[0].get_payload()[1].get_payload(decode=True).decode()
+    # A reply has the subject "Re: ...", which Horizon does not treat as a request.
+    instruction = 'send a new email to noreply@example.com with the subject "LEAVE"'
+    assert (instruction in body) is imap_enabled
+    assert ("unsubscribe" in body) is imap_enabled
 
 
 def test_send_daily_summary_escapes_raw_html(monkeypatch):
@@ -191,12 +259,14 @@ def test_send_daily_summary_does_not_double_escape_summary_text(monkeypatch):
     manager = EmailManager(_email_config())
     manager.send_daily_summary(summary, "Daily", ["user@example.com"])
 
-    html_part = FakeSMTP.instances[0].messages[0].get_payload()[1]
+    text_part, html_part = FakeSMTP.instances[0].messages[0].get_payload()
+    text_body = text_part.get_payload(decode=True).decode()
+    assert "Anthropic's \"memory\" post: R&amp;D" in text_body
     html_body = html_part.get_payload(decode=True).decode()
     assert "&amp;#x27;" not in html_body
     assert "&amp;quot;" not in html_body
     assert "&amp;amp;" not in html_body
-    assert "Anthropic&#x27;s &quot;memory&quot; post: R&amp;D" in html_body
+    assert "Anthropic's \"memory\" post: R&amp;D" in html_body
     assert "<script>" not in html_body
     assert "<blockquote>\n<p>From 9 items</p>\n</blockquote>" in html_body
     assert "&gt; not a quote" in html_body
@@ -323,12 +393,61 @@ def test_check_subscriptions_handles_unsubscribe_before_fetch_marks_seen(
     manager.check_subscriptions(storage)
     manager.check_subscriptions(storage)
 
+    assert mail.fetch.call_count == len(subjects)
     storage.remove_subscriber.assert_called_once_with("leaving@example.com")
     if include_subscription:
         storage.add_subscriber.assert_called_once_with("joining@example.com")
     else:
         storage.add_subscriber.assert_not_called()
     assert reply.call_count == 1 + int(include_subscription)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_replies"),
+    [
+        ("UNSUBSCRIBE", "SUBSCRIBE", ["Unsubscribed from Horizon", "Subscribed to Horizon"]),
+        ("SUBSCRIBE", "UNSUBSCRIBE", ["Subscribed to Horizon", "Unsubscribed from Horizon"]),
+    ],
+)
+def test_check_subscriptions_applies_requests_in_numeric_order(
+    monkeypatch, tmp_path, first, second, expected_replies
+):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    storage = StorageManager(str(tmp_path))
+    address = "reader@example.com"
+    if first == "UNSUBSCRIBE":
+        storage.add_subscriber(address)
+
+    subjects = {b"9": first, b"10": second}
+    mail = Mock(spec=imaplib.IMAP4_SSL)
+    mail.select.return_value = ("OK", [b"10"])
+    # SUBSCRIBE is also a substring of UNSUBSCRIBE.
+    mail.search.side_effect = [
+        ("OK", [b"10 9"]),
+        ("OK", [b"9" if first == "UNSUBSCRIBE" else b"10"]),
+    ]
+
+    def fetch(message_id, query):
+        subject = subjects[message_id]
+        message = f"From: {address}\r\nSubject: {subject}\r\n\r\n".encode()
+        return "OK", [(message_id, message), b")"]
+
+    mail.fetch.side_effect = fetch
+    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", Mock(return_value=mail))
+    manager = EmailManager(_email_config())
+    reply = Mock()
+    monkeypatch.setattr(manager, "_send_reply", reply)
+
+    manager.check_subscriptions(storage)
+
+    assert storage.load_subscribers() == ([address] if second == "SUBSCRIBE" else [])
+    assert [c.args[1] for c in reply.call_args_list] == expected_replies
+    mail.assert_has_calls([
+        call.search(None, '(UNSEEN SUBJECT "SUBSCRIBE")'),
+        call.search(None, '(UNSEEN SUBJECT "UNSUBSCRIBE")'),
+        call.fetch(b"9", "(RFC822)"),
+        call.fetch(b"10", "(RFC822)"),
+    ])
 
 
 @pytest.mark.parametrize("keyword", ["SUBSCRIBE", "UNSUBSCRIBE"])
@@ -382,6 +501,43 @@ def test_check_subscriptions_matches_decoded_subject(
         operation.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("subscribe_keyword", "unsubscribe_keyword"),
+    [("订阅", "退订"), ("订阅", "UNSUBSCRIBE"), ("SUBSCRIBE", "ABBESTÄLLEN")],
+)
+def test_check_subscriptions_searches_non_ascii_keywords_as_utf8(
+    monkeypatch: pytest.MonkeyPatch, subscribe_keyword: str, unsubscribe_keyword: str
+) -> None:
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    mail = Mock(spec=imaplib.IMAP4_SSL)
+    mail.literal = None
+    searched: list[str] = []
+
+    def search(charset: str | None, *criteria: str) -> tuple[str, list[bytes]]:
+        # Like imaplib: arguments are ASCII-encoded, a pending literal is consumed.
+        " ".join(criteria).encode("ascii")
+        literal, mail.literal = mail.literal, None
+        if literal is None:
+            assert charset is None
+            searched.append(criteria[0].split('"')[1])
+        else:
+            assert charset == "UTF-8"
+            assert criteria == ("UNSEEN", "SUBJECT")
+            searched.append(literal.decode("utf-8"))
+        return "OK", [b""]
+
+    mail.select.return_value = ("OK", [b"1"])
+    mail.search.side_effect = search
+    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", Mock(return_value=mail))
+    config = _email_config()
+    config.subscribe_keyword = subscribe_keyword
+    config.unsubscribe_keyword = unsubscribe_keyword
+
+    EmailManager(config).check_subscriptions(Mock(spec=StorageManager))
+
+    assert searched == [subscribe_keyword, unsubscribe_keyword]
+
+
 def test_check_subscriptions_logs_out_when_search_fails(monkeypatch):
     class FailingSearchIMAP:
         instances = []
@@ -415,3 +571,53 @@ def test_check_subscriptions_logs_out_when_search_fails(monkeypatch):
     # The search exception must not leave the authenticated connection open.
     assert FailingSearchIMAP.instances[0].closed is True
     assert FailingSearchIMAP.instances[0].logged_out is True
+
+
+@pytest.mark.parametrize("sender_name", ["Horizon Daily", "地平线日报", "Horizon, Inc."])
+def test_from_header_keeps_sender_name_and_address_apart(monkeypatch, sender_name):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
+    FakeSMTP.instances = []
+    manager = EmailManager(_email_config(sender_name=sender_name))
+
+    manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
+    manager._send_reply("user@example.com", "Subscribed", "Done")
+
+    messages = [message for smtp in FakeSMTP.instances for message in smtp.messages]
+    assert len(messages) == 2
+    for message in messages:
+        sent = message_from_bytes(message.as_bytes(), policy=default)
+        assert [(a.display_name, a.addr_spec) for a in sent["From"].addresses] == [
+            (sender_name, "noreply@example.com")
+        ]
+
+
+@pytest.mark.parametrize("keyword", ["SUBSCRIBE", "UNSUBSCRIBE"])
+def test_check_subscriptions_ignores_sender_address_case(
+    monkeypatch: pytest.MonkeyPatch, keyword: str
+) -> None:
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    raw_message = f"From: Reader@Example.COM\r\nSubject: {keyword}\r\n\r\n".encode()
+    mail = Mock(spec=imaplib.IMAP4_SSL)
+    mail.select.return_value = ("OK", [b"1"])
+    mail.search.side_effect = [
+        ("OK", [b"1" if keyword == "SUBSCRIBE" else b""]),
+        ("OK", [b"1" if keyword == "UNSUBSCRIBE" else b""]),
+    ]
+    mail.fetch.return_value = ("OK", [(b"1 (RFC822)", raw_message)])
+    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", Mock(return_value=mail))
+    storage = Mock(spec=StorageManager)
+    storage.load_subscribers.return_value = ["reader@example.com"]
+    manager = EmailManager(_email_config())
+    reply = Mock()
+    monkeypatch.setattr(manager, "_send_reply", reply)
+
+    manager.check_subscriptions(storage)
+
+    if keyword == "SUBSCRIBE":
+        # Already subscribed under another casing: no duplicate entry.
+        storage.add_subscriber.assert_not_called()
+        reply.assert_not_called()
+    else:
+        # The stored entry is the one removed.
+        storage.remove_subscriber.assert_called_once_with("reader@example.com")

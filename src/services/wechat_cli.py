@@ -10,10 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
-from .._cli import add_data_dir_arguments, add_log_level_argument
-from ..console_icons import get_icons
-from ..logging_config import configure_logging
+from ..ai.localization import get_labels
+from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
+from ..cli.icons import get_icons
+from ..cli.logging import configure_logging
 from ..models import WeChatConfig
 from ..storage.manager import ConfigError, StorageManager
 from .wechat import (
@@ -125,7 +127,7 @@ async def _run_login(config: WeChatConfig, storage: StorageManager, force: bool)
     while loop.time() < deadline:
         await notifier.refresh_context(timeout=LONG_POLL_TIMEOUT)
         if notifier.session and notifier.session.ready:
-            console.print(f"[green]Connected.[/green] Session saved to {path}")
+            console.print(Text.assemble(("Connected.", "green"), f" Session saved to {path}"))
             if not config.enabled:
                 console.print("Set wechat.enabled = true to send daily briefings.")
             return
@@ -136,7 +138,7 @@ async def _run_login(config: WeChatConfig, storage: StorageManager, force: bool)
 async def _run_status(config: WeChatConfig, storage: StorageManager, refresh: bool) -> None:
     notifier = WeChatNotifier(config, storage, console=console)
     if notifier.session is None:
-        console.print(f"No session at {notifier.session_path}. Run 'horizon-wechat login'.")
+        console.print(f"No session at {notifier.session_path}. Run 'horizon-wechat login'.", markup=False)
         sys.exit(1)
     if refresh:
         await notifier.refresh_context(timeout=LONG_POLL_TIMEOUT)
@@ -154,17 +156,16 @@ async def _run_status(config: WeChatConfig, storage: StorageManager, refresh: bo
 
 async def _run_test(config: WeChatConfig, storage: StorageManager, lang: str, dry_run: bool, icons=None) -> None:
     if config.languages and lang not in config.languages:
-        console.print(f"Language '{lang}' is filtered out by wechat.languages.")
+        console.print(f"Language '{lang}' is filtered out by wechat.languages.", markup=False)
         return
     sample = (
-        "# Horizon 微信推送测试\n\n这是一条测试消息。\n\n[Horizon](https://github.com/Thysrael/Horizon)"
-        if lang == "zh" else
-        "# Horizon WeChat test\n\nThis is a test message.\n\n[Horizon](https://github.com/Thysrael/Horizon)"
+        get_labels(lang)["wechat_test_message"]
+        + "\n\n[Horizon](https://github.com/Thysrael/Horizon)"
     )
     if dry_run:
         # A preview neither loads credentials nor connects to WeChat.
         for index, chunk in enumerate(plan_chunks(sample, config.chunk_size, lang), start=1):
-            console.print(Panel(chunk, title=f"Message {index}"))
+            console.print(Panel(Text(chunk), title=f"Message {index}"))
         console.print("Dry run complete. No message was sent.")
         return
     if not config.enabled:

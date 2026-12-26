@@ -18,7 +18,8 @@ in the runtime configuration.
 2. **Content preparation** — The profile's `content.analysis_max_chars` and
    `content.sampling` control how much article text reaches the model. Sampling
    keeps either the opening or excerpts from the beginning, middle, and end.
-   Available comments and engagement metadata are added separately.
+   Comments from the item's separate `comments` list are rendered into their
+   own prompt section, and engagement metadata is added separately.
 3. **Profile analysis** — The selected profile's `analysis.md` prompt evaluates
    the item and returns a score, reason, one-sentence summary, and tags.
 4. **Validation and retry** — Responses are parsed as JSON. Failed AI calls are
@@ -27,8 +28,12 @@ in the runtime configuration.
 5. **Profile filtering** — If a runtime threshold is configured for the resolved
    profile, only items meeting it continue. Without a threshold, analyzed items
    continue without score filtering.
-6. **Digest selection** — Topic deduplication runs within each profile. Optional
-   category quotas and a final item cap select the items to enrich.
+6. **Digest selection** — `DigestSelector` in `src/processing/selection.py`
+   deduplicates topics within each resolved profile. If Twitter reply expansion
+   is enabled, only tweets with new replies are scored again. A failed rescore
+   keeps the original analysis. The selector reapplies thresholds and ranks
+   the updated candidates before filling group quotas and applying the final
+   item cap.
 
 Analysis and enrichment concurrency are configured through
 `ai.analysis_concurrency` and `ai.enrichment_concurrency`. Result order is

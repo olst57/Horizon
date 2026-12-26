@@ -68,6 +68,12 @@ Supported styles:
 This setting affects terminal output only. Icons embedded in generated Markdown
 and webhook message content are unchanged.
 
+## Run Summary
+
+At the end of `horizon`, `Publication` lists the languages saved locally. Check `Delivery` separately: `Webhook 2/3` means two of three messages succeeded. Email counts recipients accepted by the SMTP server, and WeChat counts complete digests, even when sent in chunks. `skipped` means a language was filtered out or the email list was empty.
+
+`Completed with warnings` keeps exit code 0. For example, a failed delivery or Pages copy does not invalidate the local digest. A fatal error, such as every active source failing, still exits with a nonzero code.
+
 ## Processing Profiles
 
 Profiles define how to evaluate and present content; the runtime configuration
@@ -112,6 +118,20 @@ rules, and block tool permissions.
 
 Configure which AI model analyzes and enriches your content.
 
+Set `ai.languages` to `["ru"]` for Russian Markdown digests or `["en", "ru"]`
+to produce both English and Russian digests. The same language setting applies
+to the overview and individual articles in multipart Markdown webhooks, webhook
+message titles, Feishu/Lark collapsible cards, and WeChat delivery notes.
+
+Set `ai.languages` to `["ar"]` for Modern Standard Arabic digests. GitHub Pages
+posts and email summaries are laid out right to left for Arabic (`ar`) and for
+the other right-to-left tags `fa`, `he` and `ur`. Use the bare tag `ar`: a
+region tag such as `ar-SA` gets the right-to-left layout but English labels.
+
+Fixed interface text (headings, labels, dates, message titles) is built in for
+`en`, `zh`, `ru`, `ar`, and `fr`. Other language tags still get AI-generated content in
+that language, but the fixed interface text falls back to English.
+
 For eligible ChatGPT subscribers, [Sign in with ChatGPT](chatgpt.md) provides an
 optional `openai-chatgpt` provider using the official ChatGPT plan-usage flow.
 Run `uv run horizon-chatgpt login`, then select a model with
@@ -143,6 +163,50 @@ Common API key variable names:
 | Aliyun DashScope | `DASHSCOPE_API_KEY` |
 | Doubao | `DOUBAO_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
+| Atlas Cloud | `ATLASCLOUD_API_KEY` |
+
+**Ordered model fallback**:
+
+Use `ai.models` instead of top-level `provider`, `model`, `api_key_env` or
+`provider_chain` to choose each model and endpoint explicitly. Existing
+single-model and `provider_chain` configurations still work without changes.
+
+```json
+{
+  "ai": {
+    "models": [
+      {
+        "provider": "deepseek",
+        "model": "deepseek-v4-flash",
+        "api_key_env": "DEEPSEEK_API_KEY"
+      },
+      {
+        "provider": "openai",
+        "model": "gpt-5-mini",
+        "api_key_env": "OPENAI_API_KEY"
+      },
+      {
+        "provider": "openai",
+        "model": "qwen3.5",
+        "base_url": "https://example.com/v1",
+        "api_key_env": "QWEN_API_KEY"
+      }
+    ],
+    "temperature": 0.3,
+    "languages": ["zh"]
+  }
+}
+```
+
+Replace the example URL with your own OpenAI-compatible endpoint. Each request
+starts at the first entry. On an empty response, rate limit, billing error
+(HTTP 402), server error (HTTP 5xx), connection failure or other supported
+fallback error, Horizon sends the same prompts to the next entry. The first
+nonblank response wins. Other errors stop the request.
+
+The list must contain at least one entry. Providers may repeat. Set connection
+options and `extra_body` on each entry; keep `temperature`, `max_tokens`,
+`languages`, throttling and concurrency settings on `ai`.
 
 **Anthropic Claude**:
 
@@ -170,7 +234,7 @@ temperature in the same call, with at most one retry per parameter.
 {
   "ai": {
     "provider": "openai",
-    "model": "gpt-4",
+    "model": "gpt-5.6-sol",
     "api_key_env": "OPENAI_API_KEY",
     "throttle_sec": 0
   }
@@ -276,6 +340,21 @@ request:
 ```
 
 Use the [DashScope compatible-mode](https://help.aliyun.com/zh/dashscope/developer-reference/use-dashscope-by-calling-openai-api) endpoint. Set `DASHSCOPE_API_KEY` in your `.env`. Optional: set `base_url` to override the default `https://dashscope.aliyuncs.com/compatible-mode/v1`.
+
+**Atlas Cloud** (OpenAI-compatible gateway):
+
+```json
+{
+  "ai": {
+    "provider": "atlascloud",
+    "model": "deepseek-ai/deepseek-v4-flash",
+    "api_key_env": "ATLASCLOUD_API_KEY",
+    "throttle_sec": 0
+  }
+}
+```
+
+Create a key in the [Atlas Cloud console](https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=Horizon) and set `ATLASCLOUD_API_KEY` in your `.env`. The default `base_url` is `https://api.atlascloud.ai/v1`. Model ids use the `vendor/model` form; list the current ones with `GET https://api.atlascloud.ai/v1/models`.
 
 **Ollama**:
 
@@ -410,11 +489,28 @@ for validation and fallback rules.
         "repo": "cpython",
         "enabled": true,
         "category": "oss"
+      },
+      {
+        "type": "trending",
+        "since": "weekly",
+        "language": "python",
+        "spoken_language": "zh",
+        "enabled": true,
+        "category": "github-trending",
+        "profile": "tech-news"
       }
     ]
   }
 }
 ```
+
+The `trending` type scrapes the [GitHub Trending](https://github.com/trending) page — GitHub has no public Trending API. All filter fields are optional:
+
+- `since` — chart period: `"daily"` (default), `"weekly"`, or `"monthly"`. It selects which Trending chart is read and is independent of the digest time window.
+- `language` — programming language filter (e.g. `"python"`), matching the language path on the Trending page.
+- `spoken_language` — spoken language, mapped to GitHub's `spoken_language_code` query parameter (e.g. `"zh"`). Omitting both language filters keeps the all-language behavior.
+
+Trending items are snapshots of the live chart: item ids are date-scoped (`github:trending:<YYYY-MM-DD>:<owner>/<repo>`), so a repository that trends on consecutive days re-enters the digest, and the same repository appearing on several configured charts is merged into a single item per digest.
 
 ### Hacker News
 
@@ -511,13 +607,19 @@ Telegram scraping uses the public web preview at `https://t.me/s/<channel>`, so 
 
 ### Twitter
 
-Requires an [Apify](https://apify.com) account. Set `APIFY_TOKEN` in your `.env` file. The free tier includes $5/month of credit, enough for roughly 20,000 tweets.
+Both modes fetch user timelines. Only Apify supports keyword searches and fetching reply text.
+
+- **Apify** (default): requires an [Apify](https://apify.com) account. Set `APIFY_TOKEN` in your `.env` file. Usage counts against your Apify credits.
+- **Playwright** (`"mode": "playwright"`): requires a logged-in X account, but no Apify account or fees. See the [Twitter / X Cookie Guide](twitter-cookies.md). The defaults for `cookie_dir` and `cookie_file_pattern` are `data` and `x_cookies_*.json`, respectively.
+
+Example for Apify:
 
 ```json
 {
   "sources": {
     "twitter": {
       "enabled": true,
+      "mode": "apify",
       "users": ["karpathy", "ylecun"],
       "keywords": ["LLM", "open source"],
       "fetch_limit": 10,
@@ -535,8 +637,8 @@ Requires an [Apify](https://apify.com) account. Set `APIFY_TOKEN` in your `.env`
 - `keywords` — independent X search queries fetched via Apify scweet `source_mode: "search"`. These search beyond the configured `users`; they do not filter those users' timelines. Playwright mode logs a warning and skips keyword fetching.
 - `fetch_limit` — in Apify mode, the requested tweet limit per actor run is `max(100, fetch_limit)`. All configured users share one profile run, and each non-empty keyword query starts a separate search run. This is not a total limit for the Twitter source.
 - `category` — optional tag for balanced digest grouping (applies to all tweets from this source)
-- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and append them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
-- `max_replies_per_tweet` — maximum reply lines to append per tweet (default: 3)
+- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and add them to each tweet's `comments` as typed entries (author, text, likes as `score`, reply count as `replies`). AI prompts render them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
+- `max_replies_per_tweet` — maximum reply comments to store per tweet (default: 3)
 - `max_tweets_to_expand` — cap on how many tweets get reply expansion per run, to control Apify credit usage (default: 10)
 - `reply_min_likes` — only include replies with at least this many likes (default: 0)
 
@@ -592,34 +694,9 @@ uv pip install --only-binary=:all: openbb openbb-benzinga
 
 OpenBB provider credentials are handled by the OpenBB SDK itself, using its own environment variables or user settings. Horizon does not pass those secrets through the active config file.
 
-### OSS Insight (Trending GitHub Repos)
+### OSS Insight (Removed)
 
-Pulls top star-gain repositories from the [OSS Insight](https://ossinsight.io) public API, which aggregates GitHub WatchEvents. Useful for surfacing repos that are gaining stars right now without needing to scrape GitHub Trending or query BigQuery.
-
-```json
-{
-  "sources": {
-    "ossinsight": {
-      "enabled": true,
-      "period": "past_24_hours",
-      "languages": ["All", "Python", "TypeScript"],
-      "keywords": [],
-      "min_stars": 10,
-      "max_items": 30,
-      "category": "oss-trending"
-    }
-  }
-}
-```
-
-- `period` — time window for star-gain ranking. Supported: `past_24_hours`, `past_28_days`. (`past_7_days` is currently broken upstream.)
-- `languages` — primary language buckets to query. Use `"All"` for the full ranking, or any GitHub language label such as `"Python"`, `"TypeScript"`, `"Rust"`, `"Jupyter Notebook"`. The scraper fans out one request per language and merges results.
-- `keywords` — optional case-insensitive substrings matched against `description`, `collection_names`, and `repo_name`. Only repos containing at least one keyword pass through. Leave empty to ingest everything trending.
-- `min_stars` — drop repos with fewer than this many stars gained in the period.
-- `max_items` — final cap after merging and sorting by `stars_gained` descending.
-- `category` — optional tag for balanced digest grouping (e.g., `"oss-trending"`)
-
-No API key is required.
+OSS Insight [shut down on December 4, 2026](https://ossinsight.io/blog/ossinsight-is-shutting-down), and `api.ossinsight.io` now returns `410 Gone`. The OSS Insight source has been removed. Existing configs that still contain a `sources.ossinsight` section continue to load, but the section is ignored; if it is enabled, Horizon prints a warning on each run. Remove the section from your config to silence it.
 
 ## Filtering
 
@@ -682,9 +759,13 @@ digest limits:
   `categories` lists then contain profile IDs.
 - `default_group`: Group key for items whose category (or profile, with
   `group_by: "profile"`) does not match any configured group. Default is
-  `other`.
-- `default_group_limit`: Optional positive limit for unmatched items. If omitted,
-  unmatched items are unlimited except for `max_items`.
+  `other`. Use a different key, such as `uncategorized`, if `category_groups`
+  already defines an `other` quota and you want unmatched items counted
+  separately. Reusing a key makes matched and unmatched items share that
+  configured group's limit.
+- `default_group_limit`: Optional positive limit for unmatched items. It applies
+  only when `default_group` is not a key in `category_groups`. In that case, if
+  this limit is omitted, unmatched items are unlimited except for `max_items`.
 
 Balanced digest filtering runs after configured profile filtering and topic
 deduplication, but before enrichment. This reduces enrichment calls to only the
@@ -695,7 +776,7 @@ All source types support a `category` field: `sources.rss[].category`,
 `sources.github[].category`, `sources.hackernews.category`,
 `sources.reddit.subreddits[].category`, `sources.reddit.users[].category`,
 `sources.telegram.channels[].category`, `sources.twitter.category`,
-`sources.openbb.watchlists[].category`, `sources.ossinsight.category`,
+`sources.openbb.watchlists[].category`,
 `sources.gdelt.category`, and `sources.google_news.category`.
 Sources without a category set enter the default group.
 
@@ -849,10 +930,11 @@ Webhook notification is optional and disabled unless `webhook.enabled` is `true`
 - `url_env`: Environment variable that contains the webhook URL. For example, set `HORIZON_WEBHOOK_URL=https://...` in `.env`.
 - `delivery`: Controls how messages are sent. Use `summary` for one full message, or `summary_and_items` for one overview message followed by one message per selected item.
 - `overview_position`: Controls where the overview is sent in `summary_and_items` mode. Use `first` for the traditional order, or `last` to send item details in reverse and keep the overview as the newest chat message.
-- `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering.
+- `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering, or `wecom` for WeCom (企业微信) group robot webhooks.
 - `layout`: Controls the message layout. Use `markdown` for templated Markdown delivery, or `collapsible` with `platform: "feishu"` / `"lark"` for a single Feishu Card JSON 2.0 message with each item in a collapsed panel.
 - `fallback_layout`: Reserved fallback layout for unsupported platform/layout combinations. The current safe fallback is `markdown`.
 - `languages`: Optional webhook-only language filter. Use `["zh"]` or `["en"]` to send only selected languages; use `null` or omit it to send all configured `ai.languages`.
+- `published_url`: Optional template for the published digest URL, for platforms that can link to a hosted digest (WeCom). Supports `#{date}`, `#{language}` and the date parts `#{year}`, `#{month}`, `#{day}`, e.g. `https://example.github.io/Horizon/#{year}/#{month}/#{day}/summary-#{language}.html`. Omit it when the digest is not hosted; WeCom then attaches the uploaded Markdown file to its card instead.
 - `request_body`: Optional request body. If empty, Horizon sends a `GET` request. If provided, Horizon sends a `POST` request.
 - `headers`: Optional custom headers, one `Key: Value` pair per line.
 
@@ -871,6 +953,43 @@ When `request_body` is a JSON object or array, Horizon renders placeholders and 
 - `collapsible`: Currently supported for `platform: "feishu"` or `"lark"`. Horizon ignores `request_body` and builds one Feishu/Lark Card JSON 2.0 message with each item in a collapsed panel.
 
 For platforms without a platform-specific layout, keep `layout: "markdown"` and choose the message count with `delivery`.
+
+### WeCom Group Robot
+
+Set `platform: "wecom"` for a WeCom (企业微信) group robot webhook. With the default `delivery: "summary"`, Horizon checks the rendered Markdown `content` (including the title) against WeCom's 4096-byte UTF-8 limit:
+
+- A digest that fits within 4096 bytes is sent as one Markdown message.
+- A longer digest is sent as **one `template_card`** (`text_notice`) instead of a second message. The card shows the top headlines and a row that opens the full digest:
+  - With `published_url`, that row and the whole-card tap open the hosted digest (e.g. GitHub Pages); no attachment is uploaded.
+  - Without `published_url`, Horizon uploads the Markdown file (`Horizon-<date>-<lang>.md`) to the robot's `upload_media` endpoint (derived from the webhook URL, `type=file`) and lists it in the card as a `type: 2` attachment before sending the card.
+  - WeCom requires `card_action` on every `text_notice` card and rejects an empty URL. Without a hosted digest the card action points at the top headline's URL so the card stays tappable.
+- When `request_body` is omitted, Horizon uses its default WeCom markdown body (`{"msgtype": "markdown", "markdown": {"content": "#{message_title}\n\n#{summary}"}}`).
+- WeCom responses carry `errcode`/`errmsg`; a non-zero `errcode` is reported as a platform failure.
+
+With `delivery: "summary_and_items"`, Horizon sends the overview and individual items in the configured `overview_position` order instead. Each Markdown message must fit the limit on its own; this mode does not switch to a card.
+
+Custom `headers` apply to both the card and the attachment upload. Horizon sets the appropriate `Content-Type` for each request. Dry runs preview the card and planned attachment without uploading anything.
+
+Example (hosted digest, so the card links out):
+
+```json
+{
+  "webhook": {
+    "enabled": true,
+    "url_env": "HORIZON_WEBHOOK_URL",
+    "platform": "wecom",
+    "delivery": "summary",
+    "languages": ["zh"],
+    "published_url": "https://example.github.io/Horizon/#{year}/#{month}/#{day}/summary-#{language}.html",
+    "request_body": {
+      "msgtype": "markdown",
+      "markdown": {"content": "#{message_title}\n\n#{summary}"}
+    }
+  }
+}
+```
+
+Omit `published_url` when the digest is not hosted; the long-digest card then carries the uploaded Markdown attachment instead.
 
 Example `summary_and_items` Markdown delivery config:
 
@@ -965,7 +1084,7 @@ To keep the group chat compact while still allowing readers to browse the full b
 }
 ```
 
-With this layout, Horizon sends one interactive card containing the overview and one collapsed panel per selected item. Each panel can be expanded in Feishu to read the full item detail. The regular `request_body` template is ignored for this rendered card.
+With this layout, Horizon sends one interactive card containing the overview and one collapsed panel per selected item. Each panel can be expanded in Feishu to read the full item detail. The regular `request_body` template is ignored for this rendered card. Failure and manual notifications are sent as a plain card with the message title and text, unless you set `request_body`, which is then used for them.
 
 ```json
 {
@@ -1004,6 +1123,8 @@ With this layout, Horizon sends one interactive card containing the overview and
 ### Testing
 
 Use `horizon-webhook` to preview or send a test notification without running the full pipeline:
+
+Dry-run previews remove URL query strings and redact token-bearing Discord and Slack webhook paths.
 
 ```bash
 uv run horizon-webhook --dry-run

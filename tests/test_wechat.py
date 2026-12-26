@@ -168,13 +168,18 @@ def test_chunking_prefers_paragraphs_then_splits_long_lines():
     assert split_text_chunks("   ", 10) == []
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("lang", ["zh", "en", "ru"])
 @pytest.mark.parametrize("limit", [10, 120, 400])
 def test_budget_reminder_never_exceeds_the_configured_chunk_size(lang, limit):
     chunks = plan_chunks("a" * 1000, limit, lang, remaining=2)
     assert all(len(chunk) <= limit for chunk in chunks)
     if limit >= 120:
         assert "> " in chunks[1]  # Reminder arrives before the estimated budget is exhausted.
+
+
+def test_budget_reminder_is_localized_in_russian():
+    chunks = plan_chunks("a" * 1000, 400, "ru", remaining=2)
+    assert "Ответьте боту любым сообщением" in "".join(chunks)
 
 
 class FakeClient:
@@ -274,3 +279,18 @@ def test_disabled_filtered_missing_and_stale_sessions_do_not_send(tmp_path, monk
     sender.session_path.unlink()
     assert run(sender.send_text("x")).status == WeChatDeliveryStatus.SKIPPED
     assert sender.session is None and not fake.sent
+
+
+def test_delivery_failure_escapes_rich_markup(tmp_path, monkeypatch):
+    import io
+    from rich.console import Console
+
+    buf = io.StringIO()
+    error = ILinkError("bad [/red] msg", ret=1, errcode=1)
+    sender, _ = notifier(tmp_path, monkeypatch, session(), FakeClient(send_error=error))
+    sender.console = Console(file=buf, force_terminal=False)
+
+    result = run(sender.send_text("briefing"))
+
+    assert result.status == WeChatDeliveryStatus.PLATFORM_FAILURE
+    assert "bad [/red] msg" in buf.getvalue()

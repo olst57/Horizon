@@ -16,7 +16,7 @@ from .prompting.analysis import analysis_system_prompt, analysis_user_prompt
 from .utils import gather_ai_tasks, parse_json_response
 from .errors import AIProviderUnavailableError
 from ..models import ContentAnalysis, ContentItem
-from ..processing.content import select_content, split_content
+from ..processing.content import render_comments, select_content
 from ..processing.profiles import ProfileRegistry
 
 
@@ -88,7 +88,8 @@ class ContentAnalyzer:
     @retry(
         retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(AIProviderUnavailableError),
         stop=stop_after_attempt(3),
-        wait=wait_exponential(min=2, max=10)
+        wait=wait_exponential(min=2, max=10),
+        reraise=True,
     )
     async def _analyze_item(self, item: ContentItem) -> None:
         """Analyze a single content item.
@@ -97,12 +98,11 @@ class ContentAnalyzer:
             item: Content item to analyze (modified in-place)
         """
         profile = await self.classifier.resolve(item)
-        if item.processing:
-            item.processing.artifacts.clear()
+        assert item.processing is not None, "ContentClassifier.resolve must initialize processing"
+        item.processing.artifacts.clear()
 
-        content_parts = split_content(item.content)
         selected_content = select_content(
-            content_parts.main,
+            item.content or "",
             profile.definition.content.analysis_max_chars,
             profile.definition.content.sampling,
         )
@@ -110,9 +110,12 @@ class ContentAnalyzer:
 
         # Prepare discussion section (comments, engagement)
         discussion_parts = []
-        if content_parts.comments:
+        rendered_comments = render_comments(
+            item.comments, primary_source_type=item.source_type
+        )
+        if rendered_comments:
             discussion_parts.append(
-                f"Community Comments:\n{content_parts.comments[:1500]}"
+                f"Community Comments:\n{rendered_comments[:1500]}"
             )
 
         meta = item.metadata
@@ -127,10 +130,8 @@ class ContentAnalyzer:
             engagement_items.append(f"{meta['retweet_count']} retweets")
         if meta.get("reply_count"):
             engagement_items.append(f"{meta['reply_count']} replies")
-        if meta.get("views"):
-            engagement_items.append(f"{meta['views']} views")
-        if meta.get("bookmarks"):
-            engagement_items.append(f"{meta['bookmarks']} bookmarks")
+        if meta.get("view_count"):
+            engagement_items.append(f"{meta['view_count']} views")
         if meta.get("upvote_ratio"):
             engagement_items.append(f"upvote ratio: {meta['upvote_ratio']:.0%}")
         if engagement_items:
@@ -170,16 +171,13 @@ class ContentAnalyzer:
                 item.id,
                 failure,
             )
-            if item.processing:
-                item.processing.analysis = ContentAnalysis(
-                    score=None,
-                    reason="Analysis response parse failed",
-                    summary=item.title,
-                )
-            return
+            result = ContentAnalysis(
+                score=None,
+                reason="Analysis response parse failed",
+                summary=item.title,
+            )
 
-        if item.processing:
-            item.processing.analysis = result
+        item.processing.analysis = result
 
     @classmethod
     def _validate_analysis_response(

@@ -17,8 +17,12 @@ _LI_RE = re.compile(r"<li>\s*(.*?)\s*</li>", re.IGNORECASE | re.DOTALL)
 _ANCHOR_ID_RE = re.compile(
     r"<a\s+[^>]*id=[\"'][^\"']+[\"'][^>]*>\s*</a>", re.IGNORECASE
 )
+# An entry of the summarizer's item list, such as "1. [Title](#item-news-1) ⭐️ 8.0/10".
+_ITEM_LIST_LINK_RE = re.compile(r"^(\d+\. )\[(.+)\]\(#item-[\w-]+\)(?= \u2b50)", re.MULTILINE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MARKDOWN_SPECIAL_RE = re.compile(r"([\\`*_{}\[\]<>()#+!|])")
+# A backslash escape of punctuation, as the summarizer (or a model) writes it.
+MARKDOWN_BACKSLASH_RE = re.compile(r"\\([\\`*_{}\[\]()<>#!|+.-])")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _UNSAFE_MARKDOWN_URL_CHAR_RE = re.compile(r"[\s<>\[\]\\]")
 _SAFE_URL_SCHEMES = {"http", "https", "mailto"}
@@ -100,4 +104,6 @@ def clean_app_summary_markdown(value: str) -> str:
     own safety boundary. Email, for example, escapes after this cleanup step.
     """
     value = _ANCHOR_ID_RE.sub("", value)
+    # Without the anchors, the item list would link nowhere: keep only the titles.
+    value = _ITEM_LIST_LINK_RE.sub(r"\1\2", value)
     return _convert_details_to_markdown(value)

@@ -11,8 +11,13 @@ Horizon fetches content from multiple source types. Scrapers inherit from `BaseS
 Its status distinguishes `success`, `empty`, `partial_failure`, and `failure`.
 A successful request with no new items still counts as successful. Missing
 credentials/dependencies and exhausted request failures must be reported rather
-than returned as an empty success. The orchestrator aggregates these results for
-both CLI and MCP, retaining items from healthy sources.
+than returned as an empty success.
+
+Both the CLI and MCP call `SourceCollector.fetch(since)` in `src/scrapers/collector.py`.
+It returns a `FetchReport` with per-source `outcomes` and the combined `items`
+in `SOURCE_REGISTRY` order. If a source fails, the report keeps items from
+the other sources. `HorizonOrchestrator.fetch_all_sources(since)` still returns
+just the list of items.
 
 For independent feeds, users, or queries, use
 `await result.collect(label, fetch_items())`; the inner coroutine returns a list
@@ -20,6 +25,14 @@ of `ContentItem` objects and raises on failure. Keep retries and alternate
 endpoints inside that coroutine, so a recovered request counts as successful.
 Consumers that previously used the scraper's return value as a list should now
 read `result.items` and inspect `result.status` / `result.failures`.
+
+Each scraper returns `ContentItem` objects. `content` holds only the item's own
+source text (or `None` when there is none); community comments are stored
+separately in `comments` as `Comment` objects with `text`, optional `author`,
+`score`, `replies`, and `source_type`. Comments are rendered into text only
+when an AI stage builds its prompt. `--- Top Comments ---` and
+`--- From <source> ---` are display headings in rendered prompt text, not part
+of the stored fields.
 
 ## Hacker News
 
@@ -30,7 +43,10 @@ Uses the [Firebase HN API](https://hacker-news.firebaseio.com/v0):
 - `GET /topstories.json` — fetches top story IDs
 - `GET /item/{id}.json` — fetches story/comment details
 
-Stories and their comments are fetched concurrently. For each story, the top 5 comments are included (deleted/dead comments excluded, HTML stripped, truncated at 500 chars).
+Stories and their comments are fetched concurrently. Story text is stored in
+`content`. For each story, the top 5 comments are stored as `Comment` entries
+in `comments` (deleted/dead comments excluded, HTML stripped, truncated at
+500 chars, `source_type` set to `hackernews`).
 
 **Config** (`sources.hackernews`):
 
@@ -60,7 +76,7 @@ Uses the [GitHub REST API](https://api.github.com):
 
 Two source types are supported:
 
-- **`user_events`** — tracks push, create, release, public, and watch events for a user
+- **`user_events`** — tracks push, create, release, public, and watch events for a user within the configured collection window (up to the 300 recent events available from GitHub's Events API)
 - **`repo_releases`** — tracks new releases for a specific repository
 
 **Config** (`sources.github`, list of entries):
@@ -129,10 +145,11 @@ Uses public, no-key Reddit endpoints. Subreddit listings and comments prefer `ol
 - `GET https://old.reddit.com/r/{subreddit}/comments/{post_id}/` — post comments
 - `GET /r/{subreddit}/{sort}.json` — subreddit posts fallback
 - `GET /user/{username}/submitted.json` — user submissions
+- `GET https://old.reddit.com/user/{username}/submitted/` — user submissions fallback when JSON is blocked
 - `GET /r/{subreddit}/comments/{post_id}.json` — post comments fallback
 - `GET /r/{subreddit}/{sort}/.rss` — subreddit posts fallback when JSON is blocked
 
-Subreddits and users are fetched concurrently. Comments are sorted by score, limited to the configured count, and exclude moderator-distinguished comments. Self-text is truncated at 1500 chars, comments at 500 chars.
+Subreddits and users are fetched sequentially. Comments are sorted by score, limited to the configured count, and exclude moderator-distinguished comments. Self-text is stored in `content` and truncated at 1500 chars. Each selected comment is stored in `comments` as a `Comment` with author, text, score and `source_type=reddit`, and is truncated at 500 chars. Comments fetched through the RSS fallback use the same structure.
 
 **Config** (`sources.reddit`):
 
@@ -165,9 +182,9 @@ Subreddits and users are fetched concurrently. Comments are sorted by score, lim
 - `min_score` — minimum post score (subreddits only)
 - `category` — optional tag for balanced digest grouping; set per subreddit or per user entry
 
-**Rate limiting**: Detects HTTP 429 responses on JSON requests, reads the `Retry-After` header, waits, and retries once. Uses browser-like request headers for no-key public access.
+**Rate limiting**: Detects HTTP 429 responses on JSON and RSS requests, reads the `Retry-After` header, waits, and retries once. Uses browser-like request headers for no-key public access.
 
-**Extracted data**: title, URL, author, score, upvote ratio, comment count, subreddit, flair, self-text, top comments, and category.
+**Extracted data**: title, URL, author, score, upvote ratio, comment count, subreddit, flair, self-text in `content`, typed top comments in `comments`, and category.
 
 ## OpenBB
 
@@ -216,7 +233,12 @@ Behavior:
 
 **File**: `src/scrapers/twitter.py`
 
-Uses the [Apify](https://apify.com) platform to bypass Twitter's anti-scraping measures. The actor `altimis~scweet` is called via the Apify REST API.
+Both modes fetch user timelines. Only Apify supports keyword searches and fetching reply text.
+
+- **Apify** (default): set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
+- **Playwright**: requires a logged-in X account, but no Apify account or fees. See the [Twitter / X Cookie Guide](twitter-cookies.md).
+
+In Apify mode, Horizon calls the `altimis~scweet` actor via the Apify REST API.
 
 Flow:
 1. POST to `/v2/acts/{actor_id}/runs` to trigger a run
@@ -248,13 +270,14 @@ When users are configured, a single profile run fetches their timelines together
 - `keywords` — independent Apify search queries (`source_mode: "search"`), not filters on the configured users' timelines. Not supported in Playwright mode.
 - `fetch_limit` — in Apify mode, each profile or keyword-search actor run requests up to `max(100, fetch_limit)` tweets. This is not a combined limit: the example above starts three discovery runs with a limit of 100 tweets each, before time filtering and deduplication. Each keyword adds an actor run and associated Apify usage.
 - `category` — optional tag for balanced digest grouping (applies to all tweets from this source)
-- `fetch_reply_text` — when `true`, a second Apify run fetches reply bodies for each important tweet and appends them under `--- Top Comments ---` for AI analysis
-- `max_replies_per_tweet` — maximum reply lines per tweet (sorted by engagement score)
+- `fetch_reply_text` — when `true`, a second Apify run fetches reply bodies for each important tweet and adds them to that tweet's `comments` as `Comment` entries (`author`, `text`, likes as `score`, reply count as `replies`, `source_type=twitter`). AI prompts render them under `--- Top Comments ---`.
+- `max_replies_per_tweet` — maximum reply comments stored per tweet (sorted by engagement score)
 - `max_tweets_to_expand` — cap on reply expansion runs per pipeline cycle, to control Apify credit usage
 - `reply_min_likes` — minimum likes required for a reply to be included
 - `actor_id` — Apify actor ID (default: `altimis~scweet`)
 - `apify_token_env` — environment variable name containing the Apify API token
+- `mode` — `"apify"` (default) or `"playwright"`
+- `cookie_dir` — directory holding exported cookie JSON files (Playwright mode; default: `data`)
+- `cookie_file_pattern` — glob matched inside `cookie_dir` for cookie files (default: `x_cookies_*.json`)
 
-**Authentication**: Set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
-
-**Extracted data**: tweet text, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) reply-thread text appended under `--- Top Comments ---`.
+**Extracted data**: tweet text in `content`, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) typed reply comments in `comments`.

@@ -9,19 +9,20 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 from rich.console import Console
 
-from .._file_utils import _atomic_write_text
+from .. import __version__
+from ..ai.localization import get_labels
 from ..ai.markdown_utils import clean_app_summary_markdown
-from ..console_icons import get_icons
+from ..cli.icons import get_icons
+from ..common.files import atomic_write_text
+from ..common.url_security import UnsafeURLError, safe_request
 from ..models import WeChatConfig
 from ..storage.manager import StorageManager
-from ..url_security import UnsafeURLError, safe_request
 
 logger = logging.getLogger(__name__)
 
@@ -33,10 +34,7 @@ API_TIMEOUT = 15.0
 LONG_POLL_TIMEOUT = 35.0
 CONTEXT_REFRESH_TIMEOUT = 8.0
 
-try:
-    ILINK_BOT_AGENT = f"Horizon/{version('horizon')}"
-except PackageNotFoundError:  # pragma: no cover
-    ILINK_BOT_AGENT = "Horizon/0.1.0"
+ILINK_BOT_AGENT = f"Horizon/{__version__}"
 
 
 def _client_version_number(value: str) -> int:
@@ -102,7 +100,7 @@ class WeChatSession:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # The existing atomic writer creates its temporary file with mode 0600.
-        _atomic_write_text(path, json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
+        atomic_write_text(path, json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n")
 
     @property
     def ready(self) -> bool:
@@ -268,10 +266,7 @@ def plan_chunks(text: str, limit: int, lang: str, remaining: int = CONTEXT_MESSA
     text = format_markdown_for_wechat(text)
     chunks = split_text_chunks(text, limit)
     if chunks and remaining - len(chunks) <= 2:
-        footer = "\n\n> " + (
-            "回复任意消息，以补充微信推送额度。" if lang == "zh"
-            else "Reply to the bot to renew the WeChat reply budget."
-        )
+        footer = "\n\n> " + get_labels(lang)["wechat_budget_footer"]
         if len(footer) < limit:
             chunks = split_text_chunks(text, limit - len(footer))
             # Remind the reader before the estimated budget runs out, even on a partial delivery.
@@ -293,6 +288,7 @@ class WeChatDeliveryResult:
     status: WeChatDeliveryStatus
     detail: str | None = None
     chunks_sent: int = 0
+    language_filtered: bool = False
 
     @property
     def sent(self) -> bool:
@@ -391,13 +387,13 @@ class WeChatNotifier:
         else:
             return WeChatDeliveryResult(WeChatDeliveryStatus.SUCCESS, chunks_sent=sent)
         logger.error("WeChat delivery failed after %d messages: %s", sent, detail)
-        self.console.print(f"[red]WeChat delivery failed: {detail}[/red]")
+        self.console.print(f"WeChat delivery failed: {detail}", style="red", markup=False)
         return WeChatDeliveryResult(status, detail, sent)
 
     async def send_daily_summary(self, summary: str, lang: str) -> WeChatDeliveryResult:
         if self.config.languages and lang not in self.config.languages:
-            return WeChatDeliveryResult(WeChatDeliveryStatus.SKIPPED, "language filtered")
-        self.console.print(f"{self.icons['wechat']} Sending {lang.upper()} WeChat notification...")
+            return WeChatDeliveryResult(WeChatDeliveryStatus.SKIPPED, "language filtered", language_filtered=True)
+        self.console.print(f"{self.icons['wechat']} Sending {lang.upper()} WeChat notification...", markup=False)
         result = await self.send_text(summary, lang)
         if result.sent:
             self.console.print(f"[green]WeChat notification sent ({result.chunks_sent} messages).[/green]")

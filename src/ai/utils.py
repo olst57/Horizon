@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 from typing import Optional
 
 
@@ -25,32 +24,27 @@ def parse_json_response(response: str) -> Optional[dict]:
     """
     text = response.strip()
 
-    # Strategy 1: direct parse
+    def load_object(candidate: str) -> Optional[dict]:
+        parsed = json.loads(candidate)
+        return parsed if isinstance(parsed, dict) else None
+
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+        return load_object(text)
+    except ValueError:
         pass
 
-    # Strategy 2: extract from ```json ... ``` code block
-    if "```json" in text:
+    # Prefer fenced JSON over examples in the surrounding prose.
+    for fence in ("```json", "```"):
+        _, found, body = text.partition(fence)
+        if not found:
+            continue
         try:
-            json_str = text.split("```json")[1].split("```")[0].strip()
-            return json.loads(json_str)
-        except (json.JSONDecodeError, ValueError, IndexError):
+            return load_object(body.partition("```")[0].strip())
+        except ValueError:
             pass
 
-    # Strategy 3: extract from ``` ... ``` code block
-    if "```" in text:
-        try:
-            json_str = text.split("```")[1].split("```")[0].strip()
-            return json.loads(json_str)
-        except (json.JSONDecodeError, ValueError, IndexError):
-            pass
-
-    # Strategy 4: decode an object starting at each "{". raw_decode understands
-    # JSON strings, so braces inside values don't end the object early, and a
-    # brace group in surrounding prose (e.g. "{0-10}") is skipped instead of
-    # ending the search.
+    # raw_decode understands braces in strings and lets us skip non-JSON
+    # brace groups in prose (e.g. "{0-10}").
     decoder = json.JSONDecoder()
     start = text.find("{")
     while start != -1:
@@ -62,13 +56,5 @@ def parse_json_response(response: str) -> Optional[dict]:
             if isinstance(obj, dict):
                 return obj
         start = text.find("{", start + 1)
-
-    # Strategy 5: regex extraction as last resort
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
-        try:
-            return json.loads(match.group())
-        except (json.JSONDecodeError, ValueError):
-            pass
 
     return None
