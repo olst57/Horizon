@@ -4,12 +4,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from src.ai.classifier import ContentClassifier
+from src.ai.prompting.classification import classification_user_prompt
 from src.models import (
     ClassificationResult,
     ContentAnalysis,
     ContentArtifact,
     ContentItem,
+    Comment,
     ProcessingResult,
     SourceType,
 )
@@ -123,7 +127,7 @@ def test_candidate_profiles_restrict_ai_catalog():
         url="https://example.com/finance",
         content="The central bank reduced its benchmark rate.",
         published_at=datetime.now(timezone.utc),
-        profile=["tech-news", "finance-news"],
+        profile=[" tech-news ", "finance-news"],
     )
 
     profile = asyncio.run(
@@ -136,6 +140,15 @@ def test_candidate_profiles_restrict_ai_catalog():
     assert "## tech-news:" in requests[0]["user"]
     assert "## finance-news:" in requests[0]["user"]
     assert "## tech-blog:" not in requests[0]["user"]
+
+
+@pytest.mark.parametrize("candidates", [[], ["other", " other "], ["auto"]])
+def test_invalid_candidate_list_does_not_fall_back_to_unrestricted_routing(candidates):
+    item = make_processed_item(requested="tech-news", classified="tech-news")
+    item.profile = candidates
+
+    with pytest.raises(ValueError, match="profile candidate"):
+        asyncio.run(ContentClassifier(SimpleNamespace(), PROFILES).resolve(item))
 
 
 def test_candidate_classification_failure_falls_back_within_candidates():
@@ -159,3 +172,144 @@ def test_candidate_classification_failure_falls_back_within_candidates():
     assert item.processing is not None
     assert item.processing.classification.profile == "finance-news"
     assert item.processing.classification.confidence == 0
+
+
+def _excerpt_from_prompt(prompt: str) -> str:
+    return prompt.split("Excerpt: ", 1)[1].split("\n\nReturn:\n", 1)[0]
+
+
+def test_classification_excerpt_joins_canonical_hackernews_body_and_comments():
+    item = ContentItem(
+        id="hackernews:story:1",
+        source_type=SourceType.HACKERNEWS,
+        title="A discussion",
+        url="https://news.ycombinator.com/item?id=1",
+        content="Story body",
+        comments=[
+            Comment(
+                text="First reply",
+                author="alice",
+                source_type=SourceType.HACKERNEWS,
+            ),
+            Comment(
+                text="Second reply",
+                author="bob",
+                source_type=SourceType.HACKERNEWS,
+            ),
+        ],
+        published_at=datetime.now(timezone.utc),
+    )
+
+    excerpt = _excerpt_from_prompt(classification_user_prompt(item, PROFILES))
+
+    assert excerpt == (
+        "Story body\n\n--- Top Comments ---\n\n"
+        "[alice]: First reply\n\n[bob]: Second reply"
+    )
+    assert excerpt.count("--- Top Comments ---") == 1
+
+
+def test_classification_excerpt_joins_canonical_twitter_body_and_comments():
+    item = ContentItem(
+        id="twitter:tweet:1",
+        source_type=SourceType.TWITTER,
+        title="A tweet",
+        url="https://twitter.com/example/status/1",
+        content="Tweet body",
+        comments=[
+            Comment(
+                text="First reply",
+                author="alice",
+                score=20,
+                replies=1,
+                source_type=SourceType.TWITTER,
+            ),
+            Comment(
+                text="Second reply",
+                author="bob",
+                score=5,
+                replies=0,
+                source_type=SourceType.TWITTER,
+            ),
+        ],
+        published_at=datetime.now(timezone.utc),
+    )
+
+    excerpt = _excerpt_from_prompt(classification_user_prompt(item, PROFILES))
+
+    assert excerpt == (
+        "Tweet body\n\n--- Top Comments ---\n\n"
+        "[@alice | ❤️ 20 | 💬 1] First reply\n"
+        "[@bob | ❤️ 5 | 💬 0] Second reply"
+    )
+    assert excerpt.count("--- Top Comments ---") == 1
+
+
+def test_classification_excerpt_is_still_stripped_and_truncated_at_2000():
+    body = "A" * 1900
+    comment_text = "B" * 100
+    item = ContentItem(
+        id="hackernews:story:2",
+        source_type=SourceType.HACKERNEWS,
+        title="A long discussion",
+        url="https://news.ycombinator.com/item?id=2",
+        content=f"  {body}  ",
+        comments=[
+            Comment(
+                text=comment_text,
+                author="reader",
+                source_type=SourceType.HACKERNEWS,
+            )
+        ],
+        published_at=datetime.now(timezone.utc),
+    )
+    visible = f"{body}\n\n--- Top Comments ---\n\n[reader]: {comment_text}"
+
+    excerpt = _excerpt_from_prompt(classification_user_prompt(item, PROFILES))
+
+    assert excerpt == visible[:2000]
+    assert len(excerpt) == 2000
+    assert excerpt.startswith(body)
+    assert "--- Top Comments ---" in excerpt
+    assert "Community Comments:" not in excerpt
+
+
+def test_classification_excerpt_without_comments_is_the_stripped_body():
+    item = ContentItem(
+        id="rss:feed:plain",
+        source_type=SourceType.RSS,
+        title="Plain article",
+        url="https://example.com/plain",
+        content="  Plain body only.  ",
+        published_at=datetime.now(timezone.utc),
+    )
+
+    excerpt = _excerpt_from_prompt(classification_user_prompt(item, PROFILES))
+
+    assert excerpt == "Plain body only."
+
+
+def test_classification_excerpt_treats_legacy_marker_as_ordinary_body_text():
+    body = "Body before\n\n--- Top Comments ---\n\nBody after"
+    item = ContentItem(
+        id="rss:feed:marker",
+        source_type=SourceType.RSS,
+        title="Body contains a marker",
+        url="https://example.com/marker",
+        content=body,
+        comments=[
+            Comment(
+                text="A real typed comment",
+                author="alice",
+                source_type=SourceType.RSS,
+            )
+        ],
+        published_at=datetime.now(timezone.utc),
+    )
+
+    excerpt = _excerpt_from_prompt(classification_user_prompt(item, PROFILES))
+
+    assert excerpt == (
+        f"{body}\n\n--- Top Comments ---\n\n[alice]: A real typed comment"
+    )
+    assert excerpt.count("--- Top Comments ---") == 2

@@ -1,21 +1,21 @@
 """Interactive setup wizard for Horizon configuration."""
 
 import argparse
-import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 from rich.console import Console
-from rich.prompt import Prompt, Confirm
-from rich.table import Table
 from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+from rich.text import Text
 
-from .._cli import add_data_dir_arguments, add_log_level_argument
-from ..logging_config import configure_logging
-
+from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
+from ..cli.logging import configure_logging
 from ..models import (
     AIConfig,
     AIProvider,
@@ -35,8 +35,9 @@ from ..models import (
     TelegramChannelConfig,
     TelegramConfig,
 )
-from ..storage.manager import StorageManager
+from ..storage.manager import ConfigError, StorageManager
 from .presets import load_presets, match_sources
+from .sources import SETUP_SOURCE_TYPES, build_source_config
 
 
 console = Console(stderr=True)
@@ -66,9 +67,6 @@ def configure_ai() -> Optional[AIConfig]:
     """
     console.print("\n[bold]Step 1: AI Configuration[/bold]\n")
 
-    # Check for existing .env
-    load_dotenv()
-
     providers = [p.value for p in AIProvider]
     console.print(f"Available providers: {', '.join(providers)}")
     provider = Prompt.ask(
@@ -80,7 +78,7 @@ def configure_ai() -> Optional[AIConfig]:
     provider_enum = AIProvider(provider)
 
     provider_defaults = AI_PROVIDER_DEFAULTS.get(provider_enum, {})
-    chatgpt_account = None
+    chatgpt_account = azure_endpoint_env = api_version = None
     if provider_enum == AIProvider.OPENAI_CHATGPT:
         from ..ai.chatgpt_auth import ChatGPTAuth, MANAGE_USAGE_URL
         auth = ChatGPTAuth()
@@ -107,23 +105,42 @@ def configure_ai() -> Optional[AIConfig]:
         model = Prompt.ask(
             "Model name", default=provider_defaults.get("model", ""), console=console
         )
-        base_url = Prompt.ask(
-            "Ollama base URL (leave empty for http://localhost:11434)"
-            if provider_enum == AIProvider.OLLAMA else "Base URL (leave empty for default)",
-            default="", console=console,
-        )
+        if provider_enum == AIProvider.AZURE:
+            base_url_prompt = None
+        elif provider_enum == AIProvider.OLLAMA:
+            base_url_prompt = "Ollama base URL (leave empty for http://localhost:11434)"
+        elif provider_enum == AIProvider.LITELLM:
+            base_url_prompt = "LiteLLM proxy URL (leave empty to call the provider directly)"
+        else:
+            base_url_prompt = "Base URL (leave empty for default)"
+        base_url = Prompt.ask(base_url_prompt, default="", console=console) if base_url_prompt else ""
         api_key_env = Prompt.ask(
             "API key environment variable name",
             default=provider_defaults.get("api_key_env", "API_KEY"), console=console,
         )
+        if provider_enum == AIProvider.AZURE:
+            azure_endpoint_env = Prompt.ask(
+                "Azure endpoint environment variable name",
+                default=provider_defaults["azure_endpoint_env"], console=console,
+            )
+            api_version = Prompt.ask(
+                "Azure API version", default=provider_defaults["api_version"], console=console
+            )
 
     # Check if the key is actually set
     if api_key_env and not os.getenv(api_key_env):
         console.print(
-            f"[yellow]⚠  {api_key_env} is not set in environment or .env file.[/yellow]"
+            f"⚠  {api_key_env} is not set in environment or .env file.", style="yellow", markup=False
         )
         console.print("   AI features (smart recommendations) will be skipped.")
-        console.print(f"   Add it to your .env file later: {api_key_env}=your_key_here\n")
+        console.print(f"   Add it to your .env file later: {api_key_env}=your_key_here\n", markup=False)
+
+    if azure_endpoint_env and not os.getenv(azure_endpoint_env):
+        console.print(
+            f"⚠  {azure_endpoint_env} is not set in environment or .env file.\n"
+            f"   Add it to your .env file: {azure_endpoint_env}=https://your-resource.openai.azure.com\n",
+            style="yellow", markup=False,
+        )
 
     languages = Prompt.ask(
         "Output languages (comma-separated)",
@@ -138,6 +155,8 @@ def configure_ai() -> Optional[AIConfig]:
         base_url=base_url or None,
         api_key_env=api_key_env,
         chatgpt_account=chatgpt_account,
+        azure_endpoint_env=azure_endpoint_env,
+        api_version=api_version,
         temperature=0.3,
         max_tokens=8192,
         languages=lang_list,
@@ -149,6 +168,9 @@ def _ai_recommendations_available(ai_config: AIConfig) -> bool:
         from ..ai.chatgpt_auth import ChatGPTAuth
         return ChatGPTAuth().status(ai_config.chatgpt_account)["plan_usage"]
     if ai_config.provider == AIProvider.OLLAMA:
+        return True
+    if ai_config.provider == AIProvider.LITELLM and not ai_config.api_key_env:
+        # LiteLLM falls back to the upstream provider's own credentials.
         return True
     return bool(ai_config.api_key_env and os.getenv(ai_config.api_key_env))
 
@@ -204,9 +226,9 @@ def select_sources(
         origin_style = "green" if src.get("origin") == "preset" else "cyan"
         table.add_row(
             str(i + 1),
-            src.get("type", "?"),
-            src.get("description", ""),
-            f"[{origin_style}]{src.get('origin', '?')}[/{origin_style}]",
+            Text(src.get("type") or "?"),
+            Text(src.get("description") or ""),
+            Text(src.get("origin") or "?", style=origin_style),
             "✓",
         )
 
@@ -254,53 +276,23 @@ def build_config(
 
     for src in selected_sources:
         src_type = src.get("type", "")
-        cfg = src.get("config", {})
-
-        if src_type == "github_user":
-            github_sources.append(GitHubSourceConfig(
-                type="user_events",
-                username=cfg.get("username", ""),
-                enabled=True,
-            ))
-        elif src_type == "github_repo":
-            github_sources.append(GitHubSourceConfig(
-                type="repo_releases",
-                owner=cfg.get("owner", ""),
-                repo=cfg.get("repo", ""),
-                enabled=True,
-            ))
-        elif src_type == "rss":
-            rss_sources.append(RSSSourceConfig(
-                name=cfg.get("name", ""),
-                url=cfg.get("url", ""),
-                enabled=True,
-                category=cfg.get("category", ""),
-            ))
-        elif src_type == "reddit_subreddit":
-            reddit_subreddits.append(RedditSubredditConfig(
-                subreddit=cfg.get("subreddit", ""),
-                sort=cfg.get("sort", "hot"),
-                fetch_limit=cfg.get("fetch_limit", 15),
-                min_score=cfg.get("min_score", 50),
-            ))
-        elif src_type == "reddit_user":
-            reddit_users.append(RedditUserConfig(
-                username=cfg.get("username", ""),
-            ))
-        elif src_type == "telegram":
-            telegram_channels.append(TelegramChannelConfig(
-                channel=cfg.get("channel", ""),
-                fetch_limit=cfg.get("fetch_limit", 20),
-            ))
-        elif src_type == "hackernews":
+        if src_type == "hackernews":
             hn_enabled = True
+            continue
+        if src_type not in SETUP_SOURCE_TYPES:
+            continue
 
-    # Keep HackerNews as the fallback when no recommendation was selected.
-    hn_config = HackerNewsConfig(
-        enabled=hn_enabled or not selected_sources,
-        fetch_top_stories=30,
-        min_score=100,
-    )
+        model = build_source_config(src_type, src.get("config", {}))
+        if isinstance(model, GitHubSourceConfig):
+            github_sources.append(model)
+        elif isinstance(model, RSSSourceConfig):
+            rss_sources.append(model)
+        elif isinstance(model, RedditSubredditConfig):
+            reddit_subreddits.append(model)
+        elif isinstance(model, RedditUserConfig):
+            reddit_users.append(model)
+        elif isinstance(model, TelegramChannelConfig):
+            telegram_channels.append(model)
 
     reddit_config = RedditConfig(
         enabled=bool(reddit_subreddits or reddit_users),
@@ -316,7 +308,7 @@ def build_config(
 
     sources = SourcesConfig(
         github=github_sources,
-        hackernews=hn_config,
+        hackernews=HackerNewsConfig(enabled=hn_enabled),
         rss=rss_sources,
         reddit=reddit_config,
         telegram=telegram_config,
@@ -338,6 +330,9 @@ def build_config(
                     threshold=4.0, topic_dedup=False
                 ),
                 "finance-news": ProfileSettingsConfig(threshold=7.0),
+                "ai-creator": ProfileSettingsConfig(threshold=7.0),
+                "flightsim-news": ProfileSettingsConfig(threshold=7.0),
+                "science-news": ProfileSettingsConfig(threshold=7.0),
             }
         ),
     )
@@ -349,8 +344,7 @@ def merge_configs(new_config: Config, existing_config: Config) -> Config:
     Rules:
     - ai: use the newly selected provider settings
     - collection / digest: preserve existing values because the wizard does not prompt for them
-    - sources: deduplicate by unique key, append new ones
-    - existing enabled=false sources are preserved
+    - sources: preserve all existing routes and append only new targets
 
     Args:
         new_config: Newly generated config.
@@ -362,48 +356,47 @@ def merge_configs(new_config: Config, existing_config: Config) -> Config:
     merged = existing_config.model_copy(deep=True)
     merged.ai = new_config.ai.model_copy(deep=True)
 
-    merged.sources.github = _merge_source_list(
-        new_config.sources.github, existing_config.sources.github, _gh_key
+    target, incoming = merged.sources, new_config.sources
+    _append_new(target.github, incoming.github, _gh_key)
+    _append_new(target.rss, incoming.rss, lambda feed: str(feed.url))
+    reddit_subreddits_added = _append_new(
+        target.reddit.subreddits, incoming.reddit.subreddits, lambda sub: sub.subreddit
     )
-    merged.sources.rss = _merge_source_list(
-        new_config.sources.rss, existing_config.sources.rss, lambda source: str(source.url)
+    reddit_users_added = _append_new(
+        target.reddit.users, incoming.reddit.users, lambda user: user.username
     )
-    merged.sources.reddit.subreddits = _merge_source_list(
-        new_config.sources.reddit.subreddits,
-        existing_config.sources.reddit.subreddits,
-        lambda source: source.subreddit,
+    telegram_added = _append_new(
+        target.telegram.channels, incoming.telegram.channels, lambda channel: channel.channel
     )
-    merged.sources.reddit.users = _merge_source_list(
-        new_config.sources.reddit.users,
-        existing_config.sources.reddit.users,
-        lambda source: source.username,
-    )
-    merged.sources.telegram.channels = _merge_source_list(
-        new_config.sources.telegram.channels,
-        existing_config.sources.telegram.channels,
-        lambda source: source.channel,
-    )
-
+    if incoming.hackernews.enabled:
+        target.hackernews.enabled = True
+    if (reddit_subreddits_added or reddit_users_added) and incoming.reddit.enabled:
+        target.reddit.enabled = True
+    if telegram_added and incoming.telegram.enabled:
+        target.telegram.enabled = True
     return merged
 
 
-def _merge_source_list(new_sources, existing_sources, key):
-    """Merge and deduplicate sources without replacing existing settings."""
-    merged_by_key = {}
-    for source in existing_sources or []:
+def _append_new(existing, additions, key) -> bool:
+    """Existing targets may intentionally appear under multiple profiles."""
+    seen = {key(source) for source in existing}
+    added = False
+    for source in additions:
         source_key = key(source)
-        merged_by_key.setdefault(source_key, source.model_copy(deep=True))
-    for source in new_sources or []:
-        source_key = key(source)
-        merged_by_key.setdefault(source_key, source.model_copy(deep=True))
-    return list(merged_by_key.values())
+        if source_key not in seen:
+            existing.append(source.model_copy(deep=True))
+            seen.add(source_key)
+            added = True
+    return added
 
 
-def _gh_key(src: GitHubSourceConfig) -> str:
+def _gh_key(src: GitHubSourceConfig) -> tuple[str | None, ...]:
     """Generate unique key for a GitHub source."""
     if src.type == "user_events":
-        return f"user:{src.username}"
-    return f"repo:{src.owner}/{src.repo}"
+        return src.type, src.username
+    if src.type == "trending":
+        return src.type, *src.trending_filters()
+    return src.type, src.owner, src.repo
 
 
 def main():
@@ -417,7 +410,20 @@ def main():
 
     print_banner()
 
+    try:
+        load_dotenv()
+    except (OSError, UnicodeError) as exc:
+        console.print(f"Cannot read .env: {exc}", style="red", markup=False)
+        sys.exit(1)
     storage = StorageManager(data_dir=args.data_dir, config_path=args.config)
+    try:
+        existing = storage.load_config()
+    except FileNotFoundError:
+        existing = None
+    except (ConfigError, OSError, UnicodeError) as exc:
+        console.print(f"Cannot read the existing configuration: {exc}", style="red", markup=False)
+        console.print(f"Fix or move {storage.config_path}, then run the wizard again.", markup=False)
+        sys.exit(1)
 
     # Step 1: AI configuration
     try:
@@ -442,8 +448,10 @@ def main():
         offline = os.environ.get("HORIZON_OFFLINE", "").lower() in ("1", "true", "yes")
         if offline:
             console.print("[dim]Using local presets (offline mode)[/dim]")
-        else:
+        elif presets.get("origin") == "api":
             console.print("[dim]Loaded preset sources from API[/dim]")
+        else:
+            console.print("[yellow]Could not load presets from the API. Using local presets.[/yellow]")
     except FileNotFoundError:
         console.print("[yellow]Could not fetch presets (offline and no local file).[/yellow]")
         console.print("[yellow]Skipping preset matching.[/yellow]")
@@ -468,49 +476,60 @@ def main():
             console=console,
         ):
             console.print("[dim]Asking AI for recommendations...[/dim]")
+            from ..ai.client import safe_error_detail
             from .ai_recommend import get_ai_recommendations_sync
 
-            ai_sources = get_ai_recommendations_sync(ai_config, interests, preset_sources)
-            if ai_sources:
-                console.print(f"[green]AI recommended {len(ai_sources)} additional sources[/green]")
+            try:
+                ai_sources = get_ai_recommendations_sync(ai_config, interests, preset_sources)
+            except Exception as exc:
+                # Recommendations are optional, so setup continues without them.
+                console.print(f"[yellow]AI recommendations failed: {safe_error_detail(exc)}[/yellow]")
             else:
-                console.print("[yellow]AI returned no additional recommendations.[/yellow]")
+                if ai_sources:
+                    console.print(f"[green]AI recommended {len(ai_sources)} additional sources[/green]")
+                else:
+                    console.print("[yellow]AI returned no additional recommendations.[/yellow]")
     else:
         console.print(
-            f"\n[dim]Skipping AI recommendations ({ai_config.api_key_env} not set)[/dim]"
+            f"\nSkipping AI recommendations ({ai_config.api_key_env} not set)", style="dim", markup=False
         )
 
     # Step 5: Interactive source selection
     selected = select_sources(preset_sources, ai_sources)
 
-    if not selected:
-        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
-
     # Step 6: Build config
     config = build_config(ai_config, selected)
 
     # Merge with existing config if present
-    try:
-        existing = storage.load_config()
-        if Confirm.ask(
-            "\nExisting config.json found. Merge new sources into it?",
-            default=True,
-            console=console,
-        ):
-            config = merge_configs(config, existing)
-    except FileNotFoundError:
-        pass
+    if existing is not None and Confirm.ask(
+        "\nExisting config.json found. Merge new sources into it?",
+        default=True,
+        console=console,
+    ):
+        config = merge_configs(config, existing)
+        if not selected:
+            console.print("[yellow]No sources selected. Keeping the existing HackerNews setting.[/yellow]")
+    elif not selected:
+        config.sources.hackernews.enabled = True
+        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
 
     # Save
     path = storage.save_config(config, backup=True)
 
     # Summary
+    command = ["horizon"]
+    if args.data_dir != parser.get_default("data_dir"):
+        command += ["--data-dir", args.data_dir]
+    if args.config:
+        command += ["--config", args.config]
     console.print(Panel(
-        f"[green]✓ Configuration saved to {path}[/green]\n\n"
-        f"  AI:      {ai_config.provider.value} / {ai_config.model}\n"
-        f"  Sources: {_count_sources(config)} total\n"
-        f"  Profile: {config.processing.default_profile}\n\n"
-        f"Run [bold cyan]horizon[/bold cyan] to start aggregating!",
+        Text.assemble(
+            (f"✓ Configuration saved to {path}\n\n", "green"),
+            f"  AI:      {ai_config.provider.value} / {ai_config.model}\n",
+            f"  Sources: {_count_sources(config)} total\n",
+            f"  Profile: {config.processing.default_profile}\n\n",
+            "Run ", (shlex.join(command), "bold cyan"), " to start aggregating!",
+        ),
         title="Setup Complete",
         border_style="green",
     ))
@@ -518,24 +537,4 @@ def main():
 
 def _count_sources(config: Config) -> int:
     """Count total number of enabled sources."""
-    count = 0
-    count += len([s for s in config.sources.github if s.enabled])
-    if config.sources.hackernews.enabled:
-        count += 1
-    count += len([s for s in config.sources.rss if s.enabled])
-    if config.sources.reddit.enabled:
-        count += len([s for s in config.sources.reddit.subreddits if s.enabled])
-        count += len([s for s in config.sources.reddit.users if s.enabled])
-    if config.sources.telegram.enabled:
-        count += len([s for s in config.sources.telegram.channels if s.enabled])
-    if config.sources.twitter and config.sources.twitter.enabled:
-        count += len(config.sources.twitter.users) + len(config.sources.twitter.keywords)
-    if config.sources.openbb and config.sources.openbb.enabled:
-        count += len([s for s in config.sources.openbb.watchlists if s.enabled])
-    if config.sources.ossinsight.enabled:
-        count += 1
-    if config.sources.gdelt and config.sources.gdelt.enabled:
-        count += 1
-    if config.sources.google_news and config.sources.google_news.enabled:
-        count += 1
-    return count
+    return sum(config.sources.enabled_target_counts().values())

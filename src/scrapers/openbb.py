@@ -27,14 +27,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any, Iterable, List, Optional
 
 import httpx
 from pydantic import ValidationError
 
+from ..common.datetime import ensure_utc, parse_timestamp
+from ..models import (
+    ContentItem,
+    OpenBBConfig,
+    OpenBBWatchlist,
+    SourceType,
+    profile_route_key,
+)
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, OpenBBConfig, OpenBBWatchlist, SourceType
 
 logger = logging.getLogger(__name__)
 
@@ -92,20 +99,23 @@ class OpenBBScraper(BaseScraper):
             result.fail("openbb", ImportError("Install the openbb extra to enable this source"))
             return result
 
-        since_utc = self._ensure_utc(since)
+        since_utc = ensure_utc(since)
         seen_urls: set[tuple[str, object]] = set()
         for watchlist in self.openbb_config.watchlists:
             if not watchlist.enabled or not watchlist.symbols:
                 continue
             await result.collect(watchlist.name, self._fetch_watchlist(watchlist, since_utc))
+            if self.openbb_config.fetch_filings:
+                # The filings endpoint takes one symbol. Keep failures independent
+                # so a missing ticker cannot discard news or another ticker's filings.
+                for symbol in self._parse_symbols(watchlist.symbols):
+                    await result.collect(
+                        f"{watchlist.name}/filings/{symbol}",
+                        self._fetch_filings(watchlist, symbol, since_utc),
+                    )
         unique = []
         for item in result.items:
-            # Match cross-source deduplication: distinct editorial routes must survive.
-            if isinstance(item.profile, list):
-                route: object = tuple(profile.strip() for profile in item.profile)
-            else:
-                route = (item.profile or "auto").strip() or "auto"
-            url_key = (str(item.url), route)
+            url_key = (str(item.url), profile_route_key(item.profile))
             if url_key not in seen_urls:
                 seen_urls.add(url_key)
                 unique.append(item)
@@ -133,6 +143,69 @@ class OpenBBScraper(BaseScraper):
                 items.append(item)
         return items
 
+    async def _fetch_filings(
+        self, watchlist: OpenBBWatchlist, symbol: str, since_utc: datetime
+    ) -> List[ContentItem]:
+        provider = self.openbb_config.filings_provider
+        response = await asyncio.to_thread(
+            self._obb.equity.fundamental.filings,
+            symbol=symbol,
+            provider=provider,
+            limit=watchlist.fetch_limit,
+        )
+        items = []
+        for row in getattr(response, "results", None) or []:
+            url = self._coerce_url(getattr(row, "report_url", None))
+            published = self._filing_time(getattr(row, "filing_date", None), since_utc)
+            if not url or published is None:
+                continue
+            form = getattr(row, "report_type", None) or "filing"
+            metadata = {"watchlist": watchlist.name, "provider": provider, "symbols": [symbol]}
+            if watchlist.category is not None:
+                metadata["category"] = watchlist.category
+            try:
+                items.append(ContentItem(
+                    id=self._generate_id("openbb", "filing", self._derive_native_id(url, published)),
+                    source_type=self.SOURCE_TYPE,
+                    title=f"{symbol} {form} ({published.date()})",
+                    url=url,
+                    content=self._filing_content(row),
+                    author=symbol,
+                    published_at=published,
+                    profile=watchlist.profile,
+                    metadata=metadata,
+                ))
+            except ValidationError as exc:
+                logger.warning("Skipping invalid OpenBB filing %s: %s", url, exc)
+        return items
+
+    @staticmethod
+    def _filing_time(filed: Any, since: datetime) -> Optional[datetime]:
+        """Keep overlapping filing days; midnight is for display and stable IDs only."""
+        if isinstance(filed, str):
+            try:
+                filed = date.fromisoformat(filed)
+            except ValueError:
+                pass  # May be a full timestamp.
+        if isinstance(filed, date) and not isinstance(filed, datetime):
+            if filed < since.date():
+                return None
+            return datetime.combine(filed, time.min, tzinfo=timezone.utc)
+        published = parse_timestamp(filed)
+        return published if published and published > since else None
+
+    @staticmethod
+    def _filing_content(row: Any) -> Optional[str]:
+        parts = []
+        if description := getattr(row, "primary_doc_description", None):
+            parts.append(str(description))
+        # The fiscal period end is context, not the publication date.
+        if period := getattr(row, "report_date", None):
+            parts.append(f"Reporting period end: {period}")
+        if items := getattr(row, "items", None):
+            parts.append(f"Filing items: {items}")
+        return "\n".join(parts) or None
+
     def _raw_to_item(
         self,
         raw: Any,
@@ -149,7 +222,7 @@ class OpenBBScraper(BaseScraper):
         if not url:
             return None
 
-        published = self._coerce_datetime(getattr(raw, "date", None))
+        published = parse_timestamp(getattr(raw, "date", None))
         if published is None or published <= since_utc:
             return None
 
@@ -186,30 +259,6 @@ class OpenBBScraper(BaseScraper):
         except ValidationError as exc:
             logger.warning("Skipping invalid OpenBB article %s: %s", url, exc)
             return None
-
-    @staticmethod
-    def _ensure_utc(moment: datetime) -> datetime:
-        if moment.tzinfo is None:
-            return moment.replace(tzinfo=timezone.utc)
-        return moment.astimezone(timezone.utc)
-
-    @staticmethod
-    def _coerce_datetime(value: Any) -> Optional[datetime]:
-        """Normalize whatever OpenBB returns for `date` into aware UTC."""
-        if value is None:
-            return None
-        if isinstance(value, datetime):
-            dt = value
-        elif isinstance(value, str):
-            try:
-                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            except ValueError:
-                return None
-        else:
-            return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
 
     @staticmethod
     def _coerce_url(value: Any) -> Optional[str]:

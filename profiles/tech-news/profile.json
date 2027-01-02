@@ -2,7 +2,12 @@
   "id": "tech-news",
   "name": "Technology News",
   "display_names": {
-    "zh": "科技新闻"
+    "zh": "科技新闻",
+    "ru": "Новости технологий",
+    "ar": "أخبار التقنية",
+    "fr": "Actualités technologiques",
+    "pa": "ਤਕਨਾਲੋਜੀ ਦੀਆਂ ਖ਼ਬਰਾਂ",
+    "si": "තාක්ෂණ පුවත්"
   },
   "match": "match.md",
   "analysis": "analysis.md",

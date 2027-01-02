@@ -2,14 +2,16 @@
 
 import asyncio
 import json
-import os
 import pytest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from pydantic import ValidationError
+from rich.console import Console
 
+from src.common.url_security import UnsafeURLError
 from src.models import (
     ClassificationResult,
     ContentAnalysis,
@@ -22,6 +24,7 @@ from src.models import (
 )
 from src.services.webhook import (
     WebhookNotifier,
+    WebhookDeliveryResult,
     WebhookDeliveryStatus,
     _format_markdown_for_webhook,
     _prepare_variables_for_body,
@@ -38,46 +41,38 @@ _TEST_URL_ENV = "TEST_WEBHOOK_URL"
 _TEST_URL = "https://example.com/webhook"
 
 
+@pytest.fixture
+def webhook_dns(monkeypatch):
+    """Keep URL validation active without resolving the test host over the network."""
+    async def resolve(hostname, port):
+        assert hostname == "example.com"
+        return {"93.184.216.34"}
+
+    monkeypatch.setattr("src.common.url_security._resolve_hostname", resolve)
+
+
 # ── Template variable replacement ──
 
 
-class TestRender:
-    def test_simple_replacement(self):
-        template = "Hello #{name}, today is #{date}"
-        variables = {"name": "Horizon", "date": "2026-04-24"}
-        assert _render(template, variables) == "Hello Horizon, today is 2026-04-24"
-
-    def test_no_matching_vars(self):
-        template = "Hello #{unknown}"
-        variables = {"name": "Horizon"}
-        assert _render(template, variables) == "Hello #{unknown}"
-
-    def test_empty_template(self):
-        assert _render("", {"date": "2026-04-24"}) == ""
-
-    def test_empty_vars(self):
-        assert _render("Hello #{name}", {}) == "Hello #{name}"
-
-    def test_numeric_values(self):
-        template = "#{item_count} items, #{timestamp} seconds"
-        variables = {"item_count": 15, "timestamp": 1745500000}
-        assert _render(template, variables) == "15 items, 1745500000 seconds"
-
-    def test_summary_with_multiline_content(self):
-        template = '{"text": "#{summary}"}'
-        summary = "## Title\n\nLine 1\nLine 2"
-        variables = {"summary": summary}
-        result = _render(template, variables)
-        assert summary in result
+@pytest.mark.parametrize("template, variables, expected", [
+    ("#{name} · #{date}", {"name": "Horizon", "date": "today"}, "Horizon · today"),
+    ("Hello #{unknown}", {"name": "Horizon"}, "Hello #{unknown}"),
+    ("", {"date": "2026-04-24"}, ""),
+    ("Hello #{name}", {}, "Hello #{name}"),
+    ("#{count} items, #{time} seconds", {"count": 15, "time": 30}, "15 items, 30 seconds"),
+    ('{"text": "#{summary}"}', {"summary": "Line 1\nLine 2"}, '{"text": "Line 1\nLine 2"}'),
+    ({"title": "Horizon #{date}", "count": "#{n} items"}, {"date": "today", "n": 15},
+     {"title": "Horizon today", "count": "15 items"}),
+    (["#{date}", "#{result}", "static"], {"date": "today", "result": "success"}, ["today", "success", "static"]),
+    ({"key": "#{unknown}"}, {"name": "test"}, {"key": "#{unknown}"}),
+], ids=[
+    "multiple", "unknown", "empty-template", "empty-vars", "numeric", "multiline", "dict", "list", "unknown-in-dict",
+])
+def test_render(template, variables, expected):
+    assert _render(template, variables) == expected
 
 
-class TestRenderDictAndList:
-    def test_simple_dict(self):
-        obj = {"title": "Horizon #{date}", "count": "#{item_count} items"}
-        variables = {"date": "2026-04-24", "item_count": 15}
-        result = _render(obj, variables)
-        assert result == {"title": "Horizon 2026-04-24", "count": "15 items"}
-
+class TestStructuredTemplates:
     def test_nested_dict(self):
         obj = {
             "msg_type": "interactive",
@@ -92,12 +87,6 @@ class TestRenderDictAndList:
         assert result["card"]["header"]["title"] == "Horizon 2026-04-24"
         assert result["card"]["body"]["elements"][0]["content"] == "## AI News\nLine 1"
 
-    def test_list(self):
-        obj = ["#{date}", "#{result}", "static"]
-        variables = {"date": "2026-04-24", "result": "success"}
-        result = _render(obj, variables)
-        assert result == ["2026-04-24", "success", "static"]
-
     def test_non_string_values_preserved(self):
         obj = {"count": 10, "flag": True, "extra": None, "text": "#{date}"}
         variables = {"date": "2026-04-24"}
@@ -106,11 +95,6 @@ class TestRenderDictAndList:
         assert result["flag"] is True
         assert result["extra"] is None
         assert result["text"] == "2026-04-24"
-
-    def test_no_matching_vars(self):
-        obj = {"key": "#{unknown}"}
-        result = _render(obj, {"name": "test"})
-        assert result == {"key": "#{unknown}"}
 
     def test_summary_with_quotes_safely_replaced(self):
         """Verify that quotes in summary don't break the JSON structure."""
@@ -123,93 +107,34 @@ class TestRenderDictAndList:
         assert parsed_back["content"] == summary
 
 
-class TestTruncate:
-    def test_short_value_not_truncated(self):
-        value = "hello"
-        result = _truncate(value, limit=100, split="---")
-        assert result == value
-
-    def test_truncate_by_segments(self):
-        # "aaa---bbb---ccc" → segments: "aaa"(3), "bbb"(3+3=6), "ccc"(3+3=6)
-        # limit=10 → keep "aaa"(3) + "bbb"(6) = 9 ≤ 10, drop "ccc"
-        value = "aaa---bbb---ccc"
-        result = _truncate(value, limit=10, split="---")
-        assert result == "aaa---bbb"
-
-    def test_single_segment_exceeds_limit_still_kept(self):
-        # First segment alone exceeds limit, but we always keep it
-        value = "abcdefghij---xyz"
-        result = _truncate(value, limit=5, split="---")
-        assert result == "abcdefghij"
-        assert "xyz" not in result
-
-    def test_no_split_delimiter_in_value(self):
-        # Value doesn't contain the split delimiter — returned as-is
-        value = "abcdefghij"
-        result = _truncate(value, limit=5, split="---")
-        # Without delimiter, entire value is one segment, always kept
-        assert result == value
-
-    def test_empty_value(self):
-        result = _truncate("", limit=10, split="---")
-        assert result == ""
-
-    def test_exact_limit_with_join(self):
-        # "aaa---bbb" → seg1=3, seg2=3+3(join)=6, total=9
-        # limit=9 → exact fit, keep both
-        value = "aaa---bbb"
-        result = _truncate(value, limit=9, split="---")
-        assert result == value
-
-    def test_one_char_over_limit(self):
-        # "aaa---bbb" → total=9 chars, limit=8 → drop "bbb"
-        value = "aaa---bbb"
-        result = _truncate(value, limit=8, split="---")
-        assert result == "aaa"
+@pytest.mark.parametrize(
+    "value, limit, expected",
+    [
+        ("", 10, ""),
+        ("hello", 100, "hello"),
+        ("aaa---bbb---ccc", 10, "aaa---bbb"),
+        ("aaa---bbb", 9, "aaa---bbb"),
+        ("aaa---bbb", 8, "aaa"),
+        # Keep the first segment even when it exceeds the limit.
+        ("abcdefghij---xyz", 5, "abcdefghij"),
+        ("abcdefghij", 5, "abcdefghij"),
+    ],
+)
+def test_truncate_keeps_whole_segments(value, limit, expected):
+    assert _truncate(value, limit=limit, split="---") == expected
 
 
-class TestRenderParameterized:
-    def test_plain_key_without_params(self):
-        """#{summary} without params works as before."""
-        template = "#{summary}"
-        result = _render(template, {"summary": "hello world"})
-        assert result == "hello world"
-
-    def test_key_with_limit_and_split(self):
-        """#{summary?limit=10&split=---} truncates by character count."""
-        # "aaa---bbb---ccc" → keep "aaa---bbb" (9 chars ≤ 10), drop "ccc"
-        summary = "aaa---bbb---ccc"
-        template = "#{summary?limit=10&split=---}"
-        result = _render(template, {"summary": summary})
-        assert result == "aaa---bbb"
-
-    def test_key_with_limit_no_truncation_needed(self):
-        """When value fits within limit, no truncation occurs."""
-        summary = "short text"
-        template = "#{summary?limit=100&split=---}"
-        result = _render(template, {"summary": summary})
-        assert result == summary
-
-    def test_missing_variable_with_params(self):
-        """#{unknown?limit=5&split=---} with missing key leaves placeholder."""
-        template = "#{unknown?limit=5&split=---}"
-        result = _render(template, {"date": "2026-04-24"})
-        assert result == "#{unknown?limit=5&split=---}"
-
-    def test_param_in_dict_body(self):
-        """#{summary?limit=10&split=---} works inside dict request_body."""
-        obj = {"content": "#{summary?limit=10&split=---}", "title": "#{date}"}
-        summary = "aaa---bbb---ccc"
-        result = _render(obj, {"summary": summary, "date": "2026-04-24"})
-        assert result["title"] == "2026-04-24"
-        assert result["content"] == "aaa---bbb"
-
-    def test_mix_of_plain_and_parameterized(self):
-        """Plain #{date} and parameterized #{summary?...} in same template."""
-        template = "#{date}: #{summary?limit=20&split=---}"
-        summary = "aaa---bbb---ccc"
-        result = _render(template, {"date": "2026-04-24", "summary": summary})
-        assert result == "2026-04-24: aaa---bbb---ccc"
+@pytest.mark.parametrize("template, expected", [
+    ("#{summary}", "aaa---bbb---ccc"),
+    ("#{summary?limit=10&split=---}", "aaa---bbb"),
+    ("#{summary?limit=100&split=---}", "aaa---bbb---ccc"),
+    ("#{unknown?limit=5&split=---}", "#{unknown?limit=5&split=---}"),
+    ({"content": "#{summary?limit=10&split=---}", "title": "#{date}"},
+     {"content": "aaa---bbb", "title": "today"}),
+    ("#{date}: #{summary?limit=20&split=---}", "today: aaa---bbb---ccc"),
+])
+def test_render_placeholder_parameters(template, expected):
+    assert _render(template, {"summary": "aaa---bbb---ccc", "date": "today"}) == expected
 
 
 class TestWebhookMarkdownFormatting:
@@ -234,54 +159,18 @@ class TestWebhookMarkdownFormatting:
         assert "- [Example A](https://example.com/a)" in result
         assert "- [Example B](https://example.com/b)" in result
 
-    def test_details_references_with_unsafe_href_remain_plain_text(self):
-        summary = """## Item
-
-<details><summary>References</summary>
-<ul>
-<li><a href="javascript:alert(1)">click [me](https://evil.example)</a></li>
-</ul>
-</details>
-"""
-
-        result = _format_markdown_for_webhook(summary)
-
-        assert "javascript:alert(1)" not in result
-        assert "[click](javascript:alert(1))" not in result
-        assert "- click \\[me\\]\\(https://evil.example\\)" in result
-
-    def test_details_references_with_malformed_http_href_remain_plain_text(self):
-        summary = """## Item
-
-<details><summary>References</summary>
-<ul>
-<li><a href="https://safe.example/) [bad](javascript:alert(1))">click</a></li>
-</ul>
-</details>
-"""
-
-        result = _format_markdown_for_webhook(summary)
-
-        assert "javascript:alert(1)" not in result
-        assert "[click](https://safe.example/)" not in result
-        assert "- click" in result
-
-    def test_details_references_allow_balanced_parentheses_in_href(self):
-        summary = """## Item
-
-<details><summary>References</summary>
-<ul>
-<li><a href="https://en.wikipedia.org/wiki/Colossus_(supercomputer)">Colossus</a></li>
-</ul>
-</details>
-"""
-
-        result = _format_markdown_for_webhook(summary)
-
-        assert (
-            "- [Colossus](https://en.wikipedia.org/wiki/Colossus_(supercomputer))"
-            in result
+    @pytest.mark.parametrize("href, label, expected", [
+        ("javascript:alert(1)", "click [me](https://evil.example)", r"click \[me\]\(https://evil.example\)"),
+        ("https://safe.example/) [bad](javascript:alert(1))", "click", "click"),
+        ("https://en.wikipedia.org/wiki/Colossus_(supercomputer)", "Colossus",
+         "[Colossus](https://en.wikipedia.org/wiki/Colossus_(supercomputer))"),
+    ], ids=["unsafe", "malformed", "balanced-parentheses"])
+    def test_reference_link_rendering(self, href, label, expected):
+        summary = (
+            '<details><summary>References</summary><ul>'
+            f'<li><a href="{href}">{label}</a></li></ul></details>'
         )
+        assert _format_markdown_for_webhook(summary) == f"**References**\n\n- {expected}"
 
     def test_prepare_variables_changes_summary_for_any_post_body(self):
         summary = "<details><summary>References</summary><ul><li>Plain item</li></ul></details>"
@@ -305,8 +194,8 @@ class TestWebhookMarkdownFormatting:
 
 
 class TestWebhookPreview:
-    def test_build_preview_uses_same_summary_formatting_as_send_path(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
+    def test_build_preview_uses_same_summary_formatting_as_send_path(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
         config = WebhookConfig(
             enabled=True,
             url_env=_TEST_URL_ENV,
@@ -330,15 +219,14 @@ class TestWebhookPreview:
         assert preview["url"] == _TEST_URL
         assert "**References**" in preview["body"]
         assert "<details>" not in preview["body"]
-        del os.environ[_TEST_URL_ENV]
 
-    def test_build_preview_uses_request_body_override(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook?token=secret"
+    def test_build_preview_overrides_body_and_content_type(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, "https://example.com/webhook?token=secret")
         config = WebhookConfig(
             enabled=True,
             url_env=_TEST_URL_ENV,
             request_body={"content": "configured"},
-            headers="Authorization: Bearer secret\nX-Trace: ok",
+            headers="Authorization: Bearer secret\nX-Trace: ok\ncontent-type: text/plain",
         )
         notifier = WebhookNotifier(config)
 
@@ -351,61 +239,82 @@ class TestWebhookPreview:
         parsed = json.loads(preview["body"])
         assert parsed["content"] == "override"
         assert preview["url"] == _TEST_URL
-        assert preview["headers"]["Authorization"] == "<redacted>"
-        assert preview["headers"]["X-Trace"] == "ok"
-        assert preview["headers"]["Content-Type"] == "application/json"
-        del os.environ[_TEST_URL_ENV]
+        assert preview["headers"] == {
+            "Authorization": "<redacted>",
+            "X-Trace": "ok",
+            "Content-Type": "application/json",
+        }
+
+
+class TestCollapsibleLayoutOtherMessages:
+    @pytest.mark.parametrize("platform", ["feishu", "lark"])
+    def test_failure_notification_posts_card_without_request_body(
+        self, platform, monkeypatch
+    ):
+        """The documented collapsible config has no request_body."""
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        notifier = WebhookNotifier(
+            WebhookConfig(
+                enabled=True,
+                url_env=_TEST_URL_ENV,
+                platform=platform,
+                layout="collapsible",
+            )
+        )
+        request = AsyncMock(return_value=httpx.Response(200, json={"code": 0}))
+        monkeypatch.setattr("src.services.webhook.safe_request", request)
+
+        asyncio.run(notifier.send_failure("2026-04-24", 'boom "quoted"'))
+
+        assert request.call_args.args[1] == "POST"
+        body = json.loads(request.call_args.kwargs["content"])
+        assert body["msg_type"] == "interactive"
+        assert body["card"]["header"]["title"]["content"] == "Horizon generation failed"
+        assert body["card"]["body"]["elements"] == [
+            {"tag": "markdown", "content": 'generation failed: boom "quoted"'}
+        ]
+
+    def test_configured_request_body_still_used_without_override(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        notifier = WebhookNotifier(
+            WebhookConfig(
+                enabled=True,
+                url_env=_TEST_URL_ENV,
+                platform="feishu",
+                layout="collapsible",
+                request_body={"content": "#{summary}"},
+            )
+        )
+
+        preview = notifier.build_preview({"summary": "hello"})
+
+        assert json.loads(preview["body"]) == {"content": "hello"}
 
 
 # ── JSON prefix detection ──
 
 
-class TestIsJson:
-    def test_object(self):
-        assert _isjson('{"key": "value"}') is True
-
-    def test_array(self):
-        assert _isjson("[1, 2, 3]") is True
-
-    def test_whitespace_before_brace(self):
-        assert _isjson('  {"key": 1}') is True
-
-    def test_plain_string(self):
-        assert _isjson("hello world") is False
-
-    def test_form_data(self):
-        assert _isjson("key=value&foo=bar") is False
-
-    def test_empty(self):
-        assert _isjson("") is False
+@pytest.mark.parametrize("body,expected", [
+    ('{"key": "value"}', True), ("[1, 2, 3]", True), ('  {"key": 1}', True),
+    ("hello world", False), ("key=value&foo=bar", False), ("", False),
+])
+def test_json_prefix_detection(body, expected):
+    assert _isjson(body) is expected
 
 
 # ── Header parsing ──
 
 
-class TestExtractHeaders:
-    def test_single_header(self):
-        assert _extract_headers("Content-Type: application/json") == {
-            "Content-Type": "application/json"
-        }
-
-    def test_multiple_headers(self):
-        result = _extract_headers("Authorization: Bearer abc\nX-Custom: value")
-        assert result == {"Authorization": "Bearer abc", "X-Custom": "value"}
-
-    def test_empty_string(self):
-        assert _extract_headers("") == {}
-
-    def test_none(self):
-        assert _extract_headers(None) == {}
-
-    def test_blank_lines(self):
-        result = _extract_headers("Key: val\n\nAnother: val2")
-        assert result == {"Key": "val", "Another": "val2"}
-
-    def test_invalid_line(self):
-        result = _extract_headers("NoColonHere\nValid: yes")
-        assert result == {"Valid": "yes"}
+@pytest.mark.parametrize("raw, expected", [
+    ("Content-Type: application/json", {"Content-Type": "application/json"}),
+    ("Authorization: Bearer abc\nX-Custom: value", {"Authorization": "Bearer abc", "X-Custom": "value"}),
+    ("", {}),
+    (None, {}),
+    ("Key: val\n\nAnother: val2", {"Key": "val", "Another": "val2"}),
+    ("NoColonHere\nValid: yes", {"Valid": "yes"}),
+])
+def test_extract_headers(raw, expected):
+    assert _extract_headers(raw) == expected
 
 
 class TestWebhookRedaction:
@@ -414,6 +323,44 @@ class TestWebhookRedaction:
             redact_url("https://example.com/hook?token=secret#frag")
             == "https://example.com/hook"
         )
+
+    def test_redact_url_hides_discord_webhook_token_in_path(self):
+        assert redact_url(
+            "https://discord.com/api/webhooks/123456789/secret-token?wait=true"
+        ) == "https://discord.com/api/webhooks/123456789/<redacted>"
+
+    def test_redact_url_hides_versioned_discord_webhook_token_in_path(self):
+        assert redact_url(
+            "https://discord.com/api/v10/webhooks/123456789/secret-token?wait=true"
+        ) == "https://discord.com/api/v10/webhooks/123456789/<redacted>"
+
+    def test_redact_url_hides_slack_incoming_webhook_path(self):
+        assert redact_url(
+            "https://hooks.slack.com/services/T000/B000/secret-token"
+        ) == "https://hooks.slack.com/services/<redacted>"
+
+    @pytest.mark.parametrize("domain", ["feishu.cn", "larksuite.com", "larkoffice.com"])
+    def test_redact_feishu_and_lark_hooks(self, domain):
+        prefix = f"https://open.{domain}/open-apis/bot/v2/hook/"
+        assert redact_url(prefix + "secret?foo=bar#frag") == prefix + "<redacted>"
+
+    @pytest.mark.parametrize("url", [
+        "https://open.feishu.cn/docs/bot",
+        "https://evilfeishu.cn/open-apis/bot/v2/hook/other",
+    ])
+    def test_unrelated_paths_are_unchanged(self, url):
+        assert redact_url(url) == url
+
+    @pytest.mark.parametrize("userinfo, host", [
+        ("alice:secret", "example.com:8443"),
+        ("secret", "example.com"),
+        ("alice:secret", "[2001:db8::1]:8443"),
+        ("alice:secret", "example.com:abc"),
+        ("alice:secret", ""),
+    ])
+    def test_redact_embedded_credentials(self, userinfo, host):
+        expected = f"https://<redacted>@{host}/hook" if host else "<redacted-url>"
+        assert redact_url(f"https://{userinfo}@{host}/hook?token=q") == expected
 
     def test_redact_headers_masks_sensitive_values(self):
         assert redact_headers({"Authorization": "Bearer secret", "X-Trace": "ok"}) == {
@@ -425,352 +372,148 @@ class TestWebhookRedaction:
 # ── WebhookNotifier ──
 
 
-def _run_async(coro):
-    """Helper to run async coroutine in tests."""
-    return asyncio.run(coro)
-
-
+@pytest.mark.usefixtures("webhook_dns")
 class TestWebhookNotifier:
-    def test_disabled_skips(self):
-        config = WebhookConfig(enabled=False, url_env=_TEST_URL_ENV)
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        notifier = WebhookNotifier(config)
-        assert notifier.config.enabled is False
-        del os.environ[_TEST_URL_ENV]
+    @pytest.mark.parametrize("enabled, status, warning", [
+        (False, WebhookDeliveryStatus.DISABLED, "disabled"),
+        (True, WebhookDeliveryStatus.SKIPPED, "not set"),
+    ])
+    def test_skipped_delivery_warns_without_sending(self, monkeypatch, enabled, status, warning):
+        if enabled:
+            monkeypatch.delenv(_TEST_URL_ENV, raising=False)
+        else:
+            monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        notifier = WebhookNotifier(WebhookConfig(enabled=enabled, url_env=_TEST_URL_ENV))
+        assert notifier.config.enabled is enabled
+        if enabled:
+            assert notifier.url is None
+        notifier.console = MagicMock()
+        with patch("httpx.AsyncClient") as client:
+            result = asyncio.run(notifier.notify({"date": "2026-04-24"}))
+        client.assert_not_called()
+        assert result.status == status
+        assert not result.sent
+        notifier.console.print.assert_called_once()
+        assert warning in str(notifier.console.print.call_args).lower()
 
-    def test_disabled_webhook_skips_notification(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(enabled=False, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        with patch("httpx.AsyncClient") as mock_client:
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-            mock_client.assert_not_called()
-            assert result.status == WebhookDeliveryStatus.DISABLED
-            assert result.sent is False
-        del os.environ[_TEST_URL_ENV]
+    @pytest.fixture
+    def send_request(self, monkeypatch):
+        """Capture a single delivery without mocking httpx request construction."""
+        def send(variables, *, url=_TEST_URL, **config):
+            monkeypatch.setenv(_TEST_URL_ENV, url)
+            notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV, **config))
+            requests = []
 
-    def test_empty_url_env_skips_notification(self):
-        # url_env not set in environment
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url is None
-        with patch("httpx.AsyncClient") as mock_client:
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-            mock_client.assert_not_called()
-            assert result.status == WebhookDeliveryStatus.SKIPPED
-            assert result.sent is False
+            def handle(request):
+                requests.append(request)
+                return httpx.Response(204)
 
-    def test_get_request_when_no_body(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook?date=#{date}"
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            with patch("httpx.AsyncClient", return_value=client):
+                result = asyncio.run(notifier.notify(variables))
+            assert result.sent, result.detail
+            request, = requests
+            return request
+
+        return send
+
+    def test_get_request_when_no_body(self, send_request):
+        variables = {"date": "2026-04-24", "title": "R&D in C#", "item_url": "https://example.org/?a=1&b=2"}
+        request = send_request(variables, url="https://example.com/#{date}?title=#{title}&url=#{item_url}")
+        assert request.method == "GET" and not request.content
+        assert request.url.path == "/2026-04-24"
+        assert dict(request.url.params) == {"title": variables["title"], "url": variables["item_url"]}
+
+    def test_url_placeholder_values_are_encoded(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, "https://example.com/#{date}?title=#{title}&text=#{summary?limit=20&split=---}&url=#{item_url}")
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV))
+        title, summary = "R&D in C# and C++, 100% new", "# Today\n\nMore---dropped by the limit"
+        url, _, _ = notifier._render_request_components({"date": "2026-04-24", "title": title, "summary": summary})
+        assert urlsplit(url).path == "/2026-04-24"
+        assert parse_qs(urlsplit(url).query) == {"title": [title], "text": ["# Today\n\nMore"]}
+        assert url.endswith("&url=#{item_url}")
+
+    @pytest.mark.parametrize("template, variables, expected", [
+        ('{"msg_type":"post","content":"Horizon #{date} #{item_count} items"}',
+         {"date": "2026-04-24", "item_count": 15}, "Horizon 2026-04-24 15 items"),
+        ('{"content":"#{summary}"}', {"summary": "Daily report"}, "Daily report"),
+        ({"content": "#{summary}"}, {"summary": 'AI called "GPT-5" is great'}, 'AI called "GPT-5" is great'),
+    ], ids=["multiple-fields", "string-summary", "dict-escapes-quotes"])
+    def test_post_json_body(self, send_request, template, variables, expected):
+        request = send_request(variables, request_body=template)
+        assert request.method == "POST"
+        assert request.headers["Content-Type"] == "application/json"
+        assert json.loads(request.content)["content"] == expected
+
+    def test_post_json_string_escapes_placeholder_values(self, send_request):
+        summary = '# Today\n\nAI called "GPT-5" is great, see C:\\new and R\\&D'
+        request = send_request(
+            {"important_items": 2, "summary": summary + "---omitted text"},
+            request_body='{"count": #{important_items}, "text": "#{summary?limit=60&split=---}", "url": "#{item_url}"}',
         )
-        notifier = WebhookNotifier(config)
+        assert request.headers["Content-Type"] == "application/json"
+        assert json.loads(request.content) == {"count": 2, "text": summary, "url": "#{item_url}"}
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
+    @pytest.mark.parametrize("template, summary, content_type", [
+        ("#{summary}", '{"text": "line\\nbreak"}', "application/json"),
+        ('{"data": #{summary}}', '{"text": "line\\nbreak"}', "application/json"),
+        ("[Horizon] #{summary}", 'Line 1\nAI called "GPT-5"', "application/x-www-form-urlencoded"),
+    ], ids=["json-value", "json-value-in-template", "text-in-brackets"])
+    def test_post_string_sends_other_values_unescaped(self, send_request, template, summary, content_type):
+        request = send_request({"summary": summary}, request_body=template)
+        assert request.headers["Content-Type"] == content_type
+        assert request.content.decode() == template.replace("#{summary}", summary)
 
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
+    def test_post_form_content_type(self, send_request):
+        variables = {"date": "2026-04-24", "result": "success"}
+        request = send_request(variables, request_body="date=#{date}&result=#{result}")
+        assert request.method == "POST"
+        assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
 
-            _run_async(notifier.notify({"date": "2026-04-24", "result": "success"}))
-            mock_client.get.assert_called_once()
-            call_url = mock_client.get.call_args[0][0]
-            assert "2026-04-24" in call_url
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_json_body(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body='{"msg_type": "post", "content": "Horizon #{date} #{item_count} items"}',
+    def test_post_form_preserves_placeholder_values(self, send_request):
+        title = "R&D in C++"
+        summary = "今日资讯\nA+B & x%20y"
+        link = "https://example.org/?a=1&b=2"
+        request = send_request(
+            {"message_title": title, "summary": summary + "---omitted text", "item_url": link},
+            request_body=(
+                "title=#{message_title}&message=#{summary?limit=20&split=---}"
+                "&url=#{item_url}&tag=AI+news"
+            ),
         )
-        notifier = WebhookNotifier(config)
+        assert parse_qs(request.content.decode(), keep_blank_values=True) == {
+            "title": [title], "message": [summary], "url": [link], "tag": ["AI news"],
+        }
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
+    def test_post_raw_summary_that_looks_like_form_data(self, send_request):
+        summary = "x=A+B & x%20y"
+        request = send_request({"summary": summary}, request_body="#{summary}")
+        assert request.content.decode() == summary
 
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
+    def test_custom_headers(self, send_request):
+        request = send_request({}, request_body={"key": "value"}, headers="X-Auth: token123\nX-Secret: abc")
+        assert request.headers["X-Auth"] == "token123"
+        assert request.headers["X-Secret"] == "abc"
 
-            _run_async(notifier.notify({"date": "2026-04-24", "item_count": 15}))
-            mock_client.post.assert_called_once()
-
-            call_kwargs = mock_client.post.call_args[1]
-            assert call_kwargs["headers"]["Content-Type"] == "application/json"
-
-            body_bytes = call_kwargs["content"]
-            body_str = body_bytes.decode("utf-8")
-            parsed = json.loads(body_str)
-            assert parsed["content"] == "Horizon 2026-04-24 15 items"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_json_str_body_containing_summary(self):
-        """String JSON body with #{summary} that contains special characters.
-
-        Note: when request_body is a string, #{summary} is replaced via
-        simple string substitution. If #{summary} contains unescaped quotes
-        or newlines, the resulting JSON string may become invalid. This test
-        documents that known limitation — use dict request_body for safe
-        handling of #{summary}.
-        """
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body='{"msg_type": "post", "content": "#{summary}"}',
-        )
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            # summary without special chars — should parse fine
-            summary = "Horizon daily report: 10 items"
-            _run_async(notifier.notify({"summary": summary}))
-            mock_client.post.assert_called_once()
-
-            call_kwargs = mock_client.post.call_args[1]
-            body_str = call_kwargs["content"].decode("utf-8")
-            parsed = json.loads(body_str)
-            assert parsed["content"] == summary
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_json_str_body_summary_with_quotes_breaks_json(self):
-        """String JSON body where #{summary} has quotes — JSON becomes invalid.
-
-        This demonstrates the limitation: with string request_body, #{summary}
-        containing quotes will break the JSON structure. The Content-Type falls
-        back to application/x-www-form-urlencoded because json.loads fails.
-        Use dict request_body instead for safe handling of #{summary}.
-        """
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body='{"msg_type": "post", "content": "#{summary}"}',
-        )
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            summary = 'AI called "GPT-5" is great'
-            _run_async(notifier.notify({"summary": summary}))
-            mock_client.post.assert_called_once()
-
-            call_kwargs = mock_client.post.call_args[1]
-            # json.loads fails on the rendered string, so content-type
-            # falls back to form-urlencoded
-            assert (
-                call_kwargs["headers"]["Content-Type"]
-                == "application/x-www-form-urlencoded"
-            )
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_form_body(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body="date=#{date}&result=#{result}",
-        )
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            _run_async(notifier.notify({"date": "2026-04-24", "result": "success"}))
-            mock_client.post.assert_called_once()
-
-            call_kwargs = mock_client.post.call_args[1]
-            assert (
-                call_kwargs["headers"]["Content-Type"]
-                == "application/x-www-form-urlencoded"
-            )
-        del os.environ[_TEST_URL_ENV]
-
-    def test_custom_headers(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body='{"key": "value"}',
-            headers="X-Auth: token123\nX-Secret: abc",
-        )
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-            call_kwargs = mock_client.post.call_args[1]
-            assert call_kwargs["headers"]["X-Auth"] == "token123"
-            assert call_kwargs["headers"]["X-Secret"] == "abc"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_dict_body(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body={
-                "msg_type": "interactive",
-                "card": {
-                    "schema": "2.0",
-                    "header": {"title": "Horizon #{date}"},
-                    "body": {
-                        "elements": [{"tag": "markdown", "content": "#{summary}"}]
-                    },
-                },
+    def test_post_request_with_nested_card(self, send_request):
+        body = {
+            "msg_type": "interactive",
+            "card": {
+                "schema": "2.0",
+                "header": {"title": "Horizon #{date}"},
+                "body": {"elements": [{"tag": "markdown", "content": "#{summary}"}]},
             },
-        )
-        notifier = WebhookNotifier(config)
+        }
+        request = send_request({"date": "2026-04-24", "summary": "## News\nLine 1"}, request_body=body)
+        assert request.headers["Content-Type"] == "application/json"
+        card = json.loads(request.content)["card"]
+        assert card["header"]["title"] == "Horizon 2026-04-24"
+        assert card["body"]["elements"][0]["content"] == "## News\nLine 1"
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            _run_async(
-                notifier.notify({"date": "2026-04-24", "summary": "## News\nLine 1"})
-            )
-            mock_client.post.assert_called_once()
-
-            call_kwargs = mock_client.post.call_args[1]
-            assert call_kwargs["headers"]["Content-Type"] == "application/json"
-
-            body_str = call_kwargs["content"].decode("utf-8")
-            parsed = json.loads(body_str)
-            assert parsed["card"]["header"]["title"] == "Horizon 2026-04-24"
-            assert parsed["card"]["body"]["elements"][0]["content"] == "## News\nLine 1"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_post_request_with_dict_body_and_special_chars(self):
-        """Summary containing quotes should be properly serialized."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            request_body={"content": "#{summary}"},
-        )
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            summary = 'AI called "GPT-5" is great'
-            _run_async(notifier.notify({"summary": summary}))
-            mock_client.post.assert_called_once()
-
-            body_str = mock_client.post.call_args[1]["content"].decode("utf-8")
-            parsed = json.loads(body_str)
-            assert parsed["content"] == summary
-        del os.environ[_TEST_URL_ENV]
-
-    def test_request_body_override_sends_post_without_configured_body(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            _run_async(
-                notifier.notify({"_request_body_override": {"content": "override"}})
-            )
-
-        mock_client.post.assert_called_once()
-        body = json.loads(mock_client.post.call_args[1]["content"].decode("utf-8"))
-        assert body == {"content": "override"}
-        del os.environ[_TEST_URL_ENV]
-
-    def test_http_error_logged(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-        )
-        notifier = WebhookNotifier(config)
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(
-                side_effect=httpx.ConnectError("Connection refused")
-            )
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            # Should not raise — error is logged and printed
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-        del os.environ[_TEST_URL_ENV]
+    def test_request_body_override_sends_post_without_configured_body(self, send_request):
+        request = send_request({"_request_body_override": {"content": "override"}})
+        assert request.method == "POST"
+        assert json.loads(request.content) == {"content": "override"}
 
 
 # ── Config model validation ──
@@ -788,27 +531,20 @@ class TestWebhookConfigModel:
         assert config.layout == "markdown"
         assert config.fallback_layout == "markdown"
 
-    def test_full_config(self):
-        config = WebhookConfig(
-            enabled=True,
-            url_env="HORIZON_WEBHOOK_URL",
-            request_body='{"msg_type":"post"}',
-            headers="Authorization: Bearer xxx",
-            delivery="summary_and_items",
-            overview_position="last",
-            platform="feishu",
-            layout="collapsible",
-            fallback_layout="markdown",
-            languages=["zh"],
-        )
-        assert config.enabled is True
-        assert config.url_env == "HORIZON_WEBHOOK_URL"
-        assert config.delivery == "summary_and_items"
-        assert config.overview_position == "last"
-        assert config.platform == "feishu"
-        assert config.layout == "collapsible"
-        assert config.fallback_layout == "markdown"
-        assert config.languages == ["zh"]
+    @pytest.mark.parametrize("field,value", [
+        ("delivery", "invalid_mode"),
+        ("platform", "unknown_platform"),
+        ("layout", "html"),
+        ("fallback_layout", "html"),
+        ("overview_position", "middle"),
+    ])
+    def test_invalid_option(self, field, value):
+        with pytest.raises(ValidationError, match=field):
+            WebhookConfig(enabled=True, **{field: value})
+
+    def test_each_valid_platform(self):
+        for platform in ["generic", "feishu", "lark", "dingtalk", "slack", "discord", "wecom"]:
+            assert WebhookConfig(enabled=True, platform=platform).platform == platform
 
 
 # ── Helper to build a ContentItem for testing ──
@@ -858,174 +594,83 @@ def _make_item(title="Test Item", url="https://example.com/test", score=8.0):
 # ── send_daily_summary ──
 
 
+@pytest.fixture
+def make_notifier(monkeypatch):
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+
+    def make(**options):
+        return WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV, **options))
+
+    return make
+
+
+@pytest.fixture
+def two_profiles():
+    news = _make_item(title="News")
+    blog = _make_item(title="Blog", url="https://example.com/blog")
+    blog.profile = blog.processing.classification.profile = "tech-blog"
+    return [news, blog]
+
+
 class TestSendDailySummary:
-    def test_summary_delivery_calls_notify_once(self):
-        """delivery='summary' sends a single notify call with message_kind='summary'."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
+    @pytest.mark.parametrize("lang, title", [
+        ("en", "Horizon 2026-04-24 Daily"),
+        ("zh", "Horizon 2026-04-24 日报"),
+        ("ru", "Horizon 2026-04-24: ежедневный дайджест"),
+    ])
+    def test_summary_delivery(self, make_notifier, lang, title):
+        notifier = make_notifier(delivery="summary")
         summary = "# Horizon Daily\nTest summary"
+        before = int(datetime.now(timezone.utc).timestamp())
+        with patch.object(notifier, "notify") as notify:
+            asyncio.run(notifier.send_daily_summary(
+                summary, [_make_item()], 10, "2026-04-24", lang, DailySummarizer(),
+            ))
+        notify.assert_awaited_once()
+        message = notify.await_args.args[0]
+        assert before <= int(message["timestamp"]) <= int(datetime.now(timezone.utc).timestamp())
+        assert message["message_kind"] == "summary"
+        assert message["message_title"] == title
+        assert message["summary"] == summary
+        assert message["important_items"] == 1
+        assert message["all_items"] == 10
+        assert message["result"] == "success"
+        assert message["language"] == lang
 
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary=summary,
-                    important_items=items,
-                    all_items_count=10,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-            mock_notify.assert_called_once()
-            vars = mock_notify.call_args[0][0]
-            assert vars["message_kind"] == "summary"
-            assert vars["message_title"] == "Horizon 2026-04-24 Daily"
-            assert vars["summary"] == summary
-            assert vars["important_items"] == 1
-            assert vars["all_items"] == 10
-            assert vars["result"] == "success"
-            assert vars["language"] == "en"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_summary_delivery_zh_lang(self):
-        """Chinese lang uses '日报' in message_title."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
-
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="## 测试摘要",
-                    important_items=items,
-                    all_items_count=5,
-                    date="2026-04-24",
-                    lang="zh",
-                    summarizer=summarizer,
-                )
-            )
-            vars = mock_notify.call_args[0][0]
-            assert vars["message_title"] == "Horizon 2026-04-24 日报"
-            assert vars["language"] == "zh"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_summary_and_items_delivery_calls_notify_multiple_times(self):
-        """delivery='summary_and_items' sends overview + N item notifications."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary_and_items",
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [
-            _make_item(title="Item A"),
-            _make_item(title="Item B", url="https://example.com/b"),
+    @pytest.mark.parametrize("position, lang, title", [
+        ("first", "en", "Horizon 2026-04-24 Overview"),
+        ("last", "en", "Horizon 2026-04-24 Overview"),
+        ("first", "zh", "Horizon 2026-04-24 总览"),
+        ("first", "ru", "Horizon 2026-04-24: обзор"),
+    ])
+    def test_multipart_delivery_order_and_results(self, make_notifier, position, lang, title):
+        notifier = make_notifier(delivery="summary_and_items", overview_position=position)
+        items = [_make_item(title="Item A"), _make_item(title="Item B", url="https://example.com/b")]
+        expected = [
+            WebhookDeliveryResult(WebhookDeliveryStatus.SUCCESS, status_code=200),
+            WebhookDeliveryResult(WebhookDeliveryStatus.HTTP_FAILURE, status_code=503),
+            WebhookDeliveryResult(WebhookDeliveryStatus.SUCCESS, status_code=204),
         ]
-        summary = "# Full summary"
+        with patch.object(notifier, "notify", side_effect=expected) as notify:
+            results = asyncio.run(notifier.send_daily_summary(
+                "# Full summary", items, 20, "2026-04-24", lang, DailySummarizer(),
+            ))
+        assert notify.await_count == 3
+        assert results == expected
+        sent = [call.args[0] for call in notify.await_args_list]
+        # With the overview last, the reader sees the items in reverse send order.
+        overview, first, second = sent if position == "first" else reversed(sent)
+        assert overview["message_kind"] == "overview"
+        assert overview["message_title"] == title
+        for index, message in enumerate((first, second), 1):
+            assert message["message_kind"] == "item"
+            assert message["item_index"] == index
+            assert message["item_count"] == 2
+            assert message["item_url"] == str(items[index - 1].url)
 
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary=summary,
-                    important_items=items,
-                    all_items_count=20,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-            # 1 overview + 2 items = 3 calls
-            assert mock_notify.call_count == 3
-
-            # First call: overview
-            overview_vars = mock_notify.call_args_list[0][0][0]
-            assert overview_vars["message_kind"] == "overview"
-            assert overview_vars["message_title"] == "Horizon 2026-04-24 Overview"
-
-            # Second call: first item
-            item1_vars = mock_notify.call_args_list[1][0][0]
-            assert item1_vars["message_kind"] == "item"
-            assert item1_vars["item_index"] == 1
-            assert item1_vars["item_count"] == 2
-            assert item1_vars["item_url"] == "https://example.com/test"
-
-            # Third call: second item
-            item2_vars = mock_notify.call_args_list[2][0][0]
-            assert item2_vars["message_kind"] == "item"
-            assert item2_vars["item_index"] == 2
-            assert item2_vars["item_url"] == "https://example.com/b"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_summary_and_items_overview_last_sends_reversed_items_then_overview(self):
-        """overview_position='last' keeps overview as newest chat message."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary_and_items",
-            overview_position="last",
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [
-            _make_item(title="Item A"),
-            _make_item(title="Item B", url="https://example.com/b"),
-        ]
-
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="# Full summary",
-                    important_items=items,
-                    all_items_count=20,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-
-            assert mock_notify.call_count == 3
-
-            first_vars = mock_notify.call_args_list[0][0][0]
-            second_vars = mock_notify.call_args_list[1][0][0]
-            third_vars = mock_notify.call_args_list[2][0][0]
-
-            assert first_vars["message_kind"] == "item"
-            assert first_vars["item_index"] == 2
-            assert first_vars["item_url"] == "https://example.com/b"
-            assert second_vars["message_kind"] == "item"
-            assert second_vars["item_index"] == 1
-            assert second_vars["item_url"] == "https://example.com/test"
-            assert third_vars["message_kind"] == "overview"
-            assert third_vars["message_title"] == "Horizon 2026-04-24 Overview"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_feishu_collapsible_layout_builds_single_card_message(self):
-        """Feishu collapsible layout sends one card with collapsed item panels."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary_and_items",
-            platform="feishu",
-            layout="collapsible",
-        )
-        notifier = WebhookNotifier(config)
+    @pytest.mark.parametrize("platform", ["feishu", "lark"])
+    def test_feishu_collapsible_layout_builds_single_card_message(self, make_notifier, platform):
+        notifier = make_notifier(delivery="summary_and_items", platform=platform, layout="collapsible")
         summarizer = DailySummarizer()
         items = [
             _make_item(title="Item A"),
@@ -1059,31 +704,18 @@ class TestSendDailySummary:
         assert panels[0]["header"]["title"]["content"].startswith("1. Item A")
         assert "Item 1/2" in panels[0]["elements"][0]["content"]
         assert panels[1]["header"]["title"]["content"].startswith("2. Item B")
-        del os.environ[_TEST_URL_ENV]
 
-    def test_feishu_collapsible_groups_profiles_and_resets_numbering(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            platform="feishu",
-            layout="collapsible",
-        )
-        notifier = WebhookNotifier(config)
+    def test_feishu_collapsible_groups_profiles_and_resets_numbering(self, make_notifier, two_profiles):
+        notifier = make_notifier(platform="feishu", layout="collapsible")
         summarizer = DailySummarizer(
             profile_names={
                 "tech-news": {"default": "Technology News", "zh": "科技新闻"},
                 "tech-blog": {"default": "Technology Blog", "zh": "科技博客"},
             }
         )
-        news = _make_item(title="News")
-        blog = _make_item(title="Blog", url="https://example.com/blog")
-        blog.profile = "tech-blog"
-        blog.processing.classification.profile = "tech-blog"
-
         messages = notifier.build_daily_summary_messages(
             summary="# Full summary",
-            important_items=[news, blog],
+            important_items=two_profiles,
             all_items_count=2,
             date="2026-04-24",
             lang="zh",
@@ -1099,716 +731,584 @@ class TestSendDailySummary:
         assert panels[1]["header"]["title"]["content"].startswith("1. Blog")
         assert "第 1/1 条" in panels[0]["elements"][0]["content"]
         assert "第 1/1 条" in panels[1]["elements"][0]["content"]
-        del os.environ[_TEST_URL_ENV]
 
-    def test_summary_and_items_keeps_global_and_profile_local_positions(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary_and_items",
-        )
-        notifier = WebhookNotifier(config)
+    def test_webhook_and_feishu_delivery_keep_link_query_parameters_intact(self, make_notifier):
+        query_url = "https://en.wikipedia.org/w/index.php?title=Horizon&diff=2&oldid=1&copy=3"
+        discussion_url = "https://news.ycombinator.com/item?id=42&p=2"
+        item = _make_item(title="Wiki diff", url=query_url)
+        item.metadata["discussion_url"] = discussion_url
         summarizer = DailySummarizer()
-        news = _make_item(title="News")
-        blog = _make_item(title="Blog", url="https://example.com/blog")
-        blog.profile = "tech-blog"
-        blog.processing.classification.profile = "tech-blog"
+        full_summary = asyncio.run(
+            summarizer.generate_summary([item], date="2026-04-24", total_fetched=1, language="en")
+        )
 
-        messages = notifier.build_daily_summary_messages(
-            summary="# Full summary",
-            important_items=[news, blog],
-            all_items_count=2,
+        # Standard summary webhook
+        summary_notifier = make_notifier(
+            delivery="summary",
+            request_body={"text": "#{summary}"},
+        )
+        summary_messages = summary_notifier.build_daily_summary_messages(
+            summary=full_summary,
+            important_items=[item],
+            all_items_count=1,
             date="2026-04-24",
             lang="en",
             summarizer=summarizer,
         )
+        summary_body = json.loads(summary_notifier.build_preview(summary_messages[0])["body"])["text"]
+        assert f"[Wiki diff]({query_url})" in summary_body
+        assert f"[Discussion]({discussion_url})" in summary_body
+        assert "&amp;diff=" not in summary_body
 
-        news_message, blog_message = messages[1:]
-        assert news_message["item_index"] == 1
-        assert blog_message["item_index"] == 2
-        assert news_message["item_count"] == 2
-        assert blog_message["item_count"] == 2
-        assert news_message["profile_item_index"] == 1
-        assert blog_message["profile_item_index"] == 1
-        assert news_message["profile_item_count"] == 1
-        assert blog_message["profile_item_count"] == 1
-        del os.environ[_TEST_URL_ENV]
-
-    def test_language_filter_skips_non_matching_lang(self):
-        """webhook.languages=['zh'] skips 'en' language."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-            languages=["zh"],
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
-
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="English summary",
-                    important_items=items,
-                    all_items_count=10,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-            mock_notify.assert_not_called()
-        del os.environ[_TEST_URL_ENV]
-
-    def test_language_filter_passes_matching_lang(self):
-        """webhook.languages=['zh'] allows 'zh' language."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-            languages=["zh"],
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
-
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="中文摘要",
-                    important_items=items,
-                    all_items_count=10,
-                    date="2026-04-24",
-                    lang="zh",
-                    summarizer=summarizer,
-                )
-            )
-            mock_notify.assert_called_once()
-        del os.environ[_TEST_URL_ENV]
-
-    def test_no_language_filter_sends_all(self):
-        """webhook.languages=None sends for all languages."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-            languages=None,
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
-
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="English summary",
-                    important_items=items,
-                    all_items_count=10,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-            mock_notify.assert_called_once()
-        del os.environ[_TEST_URL_ENV]
-
-    def test_timestamp_is_current_utc(self):
-        """timestamp variable reflects the current UTC time."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-            delivery="summary",
-        )
-        notifier = WebhookNotifier(config)
-        summarizer = DailySummarizer()
-        items = [_make_item()]
-
-        before = int(datetime.now(timezone.utc).timestamp())
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="test",
-                    important_items=items,
-                    all_items_count=5,
-                    date="2026-04-24",
-                    lang="en",
-                    summarizer=summarizer,
-                )
-            )
-            after = int(datetime.now(timezone.utc).timestamp())
-            vars = mock_notify.call_args[0][0]
-            ts = int(vars["timestamp"])
-            assert before <= ts <= after
-        del os.environ[_TEST_URL_ENV]
-
-    def test_summary_and_items_zh_overview_title(self):
-        """summary_and_items with zh lang uses '总览' in overview title."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
+        # Multi-message overview + item webhook
+        split_notifier = make_notifier(
             delivery="summary_and_items",
+            request_body={"text": "#{summary}"},
         )
-        notifier = WebhookNotifier(config)
+        overview_msg, item_msg = split_notifier.build_daily_summary_messages(
+            summary=full_summary,
+            important_items=[item],
+            all_items_count=1,
+            date="2026-04-24",
+            lang="en",
+            summarizer=summarizer,
+        )
+        overview_body = json.loads(split_notifier.build_preview(overview_msg)["body"])["text"]
+        item_body = json.loads(split_notifier.build_preview(item_msg)["body"])["text"]
+        assert f"[Wiki diff]({query_url})" in overview_body
+        assert f"[Wiki diff]({query_url})" in item_body
+        assert f"[Discussion]({discussion_url})" in item_body
+
+        # Feishu collapsible card
+        feishu_notifier = make_notifier(platform="feishu", layout="collapsible")
+        feishu_messages = feishu_notifier.build_daily_summary_messages(
+            summary=full_summary,
+            important_items=[item],
+            all_items_count=1,
+            date="2026-04-24",
+            lang="en",
+            summarizer=summarizer,
+        )
+        panels = [
+            el
+            for el in feishu_messages[0]["_request_body_override"]["card"]["body"]["elements"]
+            if el["tag"] == "collapsible_panel"
+        ]
+        panel_content = panels[0]["elements"][0]["content"]
+        assert f"[Wiki diff]({query_url})" in panel_content
+        assert f"[Discussion]({discussion_url})" in panel_content
+        assert "&amp;diff=" not in panel_content
+
+    def test_summary_and_items_keeps_global_and_profile_local_positions(self, make_notifier, two_profiles):
+        notifier = make_notifier(delivery="summary_and_items")
+        _, news, blog = notifier.build_daily_summary_messages(
+            "# Full summary", two_profiles, 2, "2026-04-24", "en", DailySummarizer(),
+        )
+        assert [news["item_index"], blog["item_index"]] == [1, 2]
+        for message in (news, blog):
+            assert message["item_count"] == 2
+            assert message["profile_item_index"] == message["profile_item_count"] == 1
+
+    @pytest.mark.parametrize("lang, languages, allowed", [
+        ("en", None, True),
+        ("en", ["zh"], False),
+        ("zh", ["zh"], True),
+        ("ZH", ["zh"], True),
+        ("zh-CN", ["en", "zh_CN"], True),
+        ("zh_CN", ["zh-CN"], True),
+        ("zh-TW", ["zh-CN"], False),
+        ("zh-CN", ["zh"], False),
+        ("zh-CN", [], True),
+    ])
+    def test_language_filter_matches_whole_tags(self, make_notifier, lang, languages, allowed):
+        notifier = make_notifier(languages=languages)
+        sent = WebhookDeliveryResult(WebhookDeliveryStatus.SUCCESS, status_code=200)
+        with patch.object(notifier, "notify", return_value=sent) as notify:
+            results = asyncio.run(notifier.send_daily_summary(
+                summary="Briefing", important_items=[_make_item()], all_items_count=1,
+                date="2026-04-24", lang=lang, summarizer=DailySummarizer(),
+            ))
+        if allowed:
+            notify.assert_awaited_once()
+            assert notify.await_args.args[0]["language"] == lang
+            assert results == [sent]
+        else:
+            notify.assert_not_called()
+            assert results == []
+
+    def test_russian_feishu_collapsible_card_is_localized(self, make_notifier):
+        notifier = make_notifier(platform="feishu", layout="collapsible")
         summarizer = DailySummarizer()
-        items = [_make_item()]
 
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_daily_summary(
-                    summary="中文摘要",
-                    important_items=items,
-                    all_items_count=10,
-                    date="2026-04-24",
-                    lang="zh",
-                    summarizer=summarizer,
-                )
-            )
-            overview_vars = mock_notify.call_args_list[0][0][0]
-            assert overview_vars["message_title"] == "Horizon 2026-04-24 总览"
-        del os.environ[_TEST_URL_ENV]
-
-# ── send_failure_notification ──
-
-
-class TestSendFailureNotification:
-    def test_failure_calls_notify_with_failure_vars(self):
-        """send_failure_notification sends notify with correct failure vars."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
+        messages = notifier.build_daily_summary_messages(
+            summary="# Сводка",
+            important_items=[_make_item()],
+            all_items_count=10,
+            date="2026-04-24",
+            lang="ru",
+            summarizer=summarizer,
         )
-        notifier = WebhookNotifier(config)
+        message, = messages
+        assert message["message_title"] == "Horizon 2026-04-24: дайджест с панелями"
+        card = message["_request_body_override"]["card"]
+        overview = card["body"]["elements"][0]["content"]
 
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_failure(
-                    date="2026-04-24",
-                    error_message="something went wrong",
-                )
-            )
-            mock_notify.assert_called_once()
-            vars = mock_notify.call_args[0][0]
-            assert vars["date"] == "2026-04-24"
-            assert vars["result"] == "failed"
-            assert vars["language"] == ""
-            assert vars["important_items"] == 0
-            assert vars["all_items"] == 0
-            assert vars["message_kind"] == "failure"
-            assert vars["message_title"] == "Horizon generation failed"
-            assert "something went wrong" in vars["summary"]
-        del os.environ[_TEST_URL_ENV]
+        assert card["header"]["title"]["content"] == "Horizon 2026-04-24: дайджест с панелями"
+        assert "Ежедневный дайджест Horizon - 2026-04-24" in overview
+        assert "Отобрано 1 из 10 материалов." in overview
+        assert "Разверните панели ниже" in overview
 
-    def test_failure_timestamp_is_current_utc(self):
-        """Failure notification timestamp reflects current UTC time."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
+        [empty] = notifier.build_daily_summary_messages(
+            summary="# Сводка",
+            important_items=[],
+            all_items_count=10,
+            date="2026-04-24",
+            lang="ru",
+            summarizer=summarizer,
         )
-        notifier = WebhookNotifier(config)
+        assert "ни один не достиг порога значимости" in empty["summary"]
+        assert empty["_request_body_override"]["card"]["body"]["elements"] == [
+            {"tag": "markdown", "content": empty["summary"]}
+        ]
 
-        before = int(datetime.now(timezone.utc).timestamp())
-        with patch.object(notifier, "notify", new_callable=AsyncMock) as mock_notify:
-            _run_async(
-                notifier.send_failure(
-                    date="2026-04-24",
-                    error_message="error",
-                )
-            )
-            after = int(datetime.now(timezone.utc).timestamp())
-            vars = mock_notify.call_args[0][0]
-            ts = int(vars["timestamp"])
-            assert before <= ts <= after
-        del os.environ[_TEST_URL_ENV]
+
+def test_failure_notification(make_notifier):
+    notifier = make_notifier()
+    before = int(datetime.now(timezone.utc).timestamp())
+    with patch.object(notifier, "notify") as notify:
+        asyncio.run(notifier.send_failure(date="2026-04-24", error_message="something went wrong"))
+    notify.assert_awaited_once()
+    message = notify.await_args.args[0]
+    assert before <= int(message["timestamp"]) <= int(datetime.now(timezone.utc).timestamp())
+    assert message["date"] == "2026-04-24"
+    assert message["result"] == "failed"
+    assert message["language"] == ""
+    assert message["important_items"] == message["all_items"] == 0
+    assert message["message_kind"] == "failure"
+    assert message["message_title"] == "Horizon generation failed"
+    assert "something went wrong" in message["summary"]
 
 
 # ── URL validation ──
 
 
 class TestURLValidation:
-    def test_valid_https_url_passes(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://example.com/webhook"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_valid_http_url_passes(self):
-        os.environ[_TEST_URL_ENV] = "http://example.com:8080/hook"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "http://example.com:8080/hook"
-        del os.environ[_TEST_URL_ENV]
-
     @pytest.mark.parametrize(
-        "url",
+        "url, expected",
         [
-            "http://localhost/hook",
-            "http://api.localhost/hook",
-            "https://user:password@example.com/hook",
+            (_TEST_URL, _TEST_URL),
+            ("http://example.com:8080/hook", "http://example.com:8080/hook"),
+            (f"  {_TEST_URL}  ", _TEST_URL),
+            (
+                r"https://oapi.dingtalk.com/robot/send\?access_token\=abc123",
+                "https://oapi.dingtalk.com/robot/send?access_token=abc123",
+            ),
         ],
     )
-    def test_unsafe_url_raises_value_error(self, url):
-        os.environ[_TEST_URL_ENV] = url
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        try:
-            with pytest.raises(ValueError):
-                WebhookNotifier(config)
-        finally:
-            del os.environ[_TEST_URL_ENV]
+    def test_normalizes_valid_url(self, monkeypatch, url, expected):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
+        assert WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)).url == expected
 
-    def test_no_hostname_raises_value_error(self):
-        """URLs without a hostname raise ValueError."""
-        os.environ[_TEST_URL_ENV] = "http://"
+    @pytest.mark.parametrize(
+        "url, message",
+        [
+            ("http://localhost/hook", None),
+            ("http://api.localhost/hook", None),
+            ("https://user:password@example.com/hook", None),
+            ("http://", "no hostname"),
+            ("ftp://example.com", "http or https"),
+            ("not-a-url", "http or https"),
+            ("://", "http or https"),
+            ("http://example.com:abc", "structurally invalid"),
+        ],
+    )
+    def test_rejects_invalid_url(self, monkeypatch, url, message):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
         config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="no hostname"):
+        with pytest.raises(ValueError, match=message):
             WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
 
-    def test_wrong_scheme_raises_value_error(self):
-        """URLs with non-http/https scheme raise ValueError."""
-        for bad_url in ["ftp://example.com", "not-a-url", "://"]:
-            os.environ[_TEST_URL_ENV] = bad_url
-            config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-            try:
-                with pytest.raises(ValueError, match="http or https"):
-                    WebhookNotifier(config)
-            finally:
-                del os.environ[_TEST_URL_ENV]
-
-    def test_invalid_port_raises_value_error(self):
-        """httpx.URL catches structurally invalid ports like 'abc'."""
-        os.environ[_TEST_URL_ENV] = "http://example.com:abc"
+    @pytest.mark.parametrize(
+        "url, secret",
+        [
+            ("https://alice:super-secret@example.com/hook", "super-secret"),
+            ("http://localhost/hook?key=secret-query-key", "secret-query-key"),
+            (
+                "https://open.feishu.cn:abc/open-apis/bot/v2/hook/secret-feishu-token",
+                "secret-feishu-token",
+            ),
+        ],
+    )
+    def test_invalid_url_error_redacts_secrets(self, monkeypatch, url, secret):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
         config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="structurally invalid"):
+        with pytest.raises(ValueError) as exc_info:
             WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
+        assert secret not in str(exc_info.value)
 
-    def test_empty_env_var_value_raises_value_error(self):
-        """Env var exists but is empty string → ValueError."""
-        os.environ[_TEST_URL_ENV] = ""
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="empty"):
-            WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
+    def test_build_preview_redacts_feishu_url(self, monkeypatch):
+        monkeypatch.setenv(
+            _TEST_URL_ENV,
+            "https://open.feishu.cn/open-apis/bot/v2/hook/secret-feishu-token",
+        )
+        config = WebhookConfig(
+            enabled=True,
+            url_env=_TEST_URL_ENV,
+            platform="feishu",
+            layout="collapsible",
+        )
+        notifier = WebhookNotifier(config, console=MagicMock())
+        preview = notifier.build_preview({"date": "2026-12-28", "summary": "hello"})
+        assert preview["url"] == "https://open.feishu.cn/open-apis/bot/v2/hook/<redacted>"
 
-    def test_env_var_not_set_sets_url_none(self):
-        """url_env configured but env var doesn't exist → url=None + console warning."""
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        os.environ.pop(_TEST_URL_ENV, None)
-        notifier = WebhookNotifier(config)
+    @pytest.mark.parametrize("url_env", [_TEST_URL_ENV, None])
+    def test_missing_url(self, monkeypatch, url_env):
+        monkeypatch.delenv(_TEST_URL_ENV, raising=False)
+        assert WebhookNotifier(WebhookConfig(enabled=True, url_env=url_env)).url is None
+
+    @pytest.mark.parametrize("url", ["", " "])
+    def test_empty_url_is_skipped(self, monkeypatch, url):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
+        console = MagicMock()
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
         assert notifier.url is None
-
-    def test_url_env_null_sets_url_none(self):
-        """url_env=None in config → url=None + console warning."""
-        config = WebhookConfig(enabled=True, url_env=None)
-        notifier = WebhookNotifier(config)
-        assert notifier.url is None
-
-    def test_whitespace_url_stripped_and_validated(self):
-        """URL with surrounding whitespace is stripped before validation."""
-        os.environ[_TEST_URL_ENV] = "  https://example.com/webhook  "
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://example.com/webhook"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_shell_escape_artifacts_stripped(self):
-        """Shell escape artifacts like \\? and \\= are auto-stripped from URL."""
-        os.environ[_TEST_URL_ENV] = "https://oapi.dingtalk.com/robot/send\\?access_token\\=abc123"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://oapi.dingtalk.com/robot/send?access_token=abc123"
-        del os.environ[_TEST_URL_ENV]
+        assert "not set or empty" in str(console.print.call_args)
+        result = asyncio.run(notifier.notify({}))
+        assert result.status == WebhookDeliveryStatus.SKIPPED
+        assert "not set or empty" in result.detail
 
 
 # ── HTTP status code handling ──
 
 
+@pytest.fixture
+def notify(monkeypatch):
+    """Exercise notify() with a controlled transport outcome, including raw redirects."""
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+    notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=MagicMock())
+
+    def send(outcome):
+        with patch("src.services.webhook.safe_request", AsyncMock(side_effect=[outcome])) as request:
+            result = asyncio.run(notifier.notify({"date": "2026-04-24"}))
+        request.assert_awaited_once()
+        return result, str(notifier.console.print.call_args_list)
+
+    return send
+
+
+def test_rate_limit_budget_is_shared_within_one_batch(monkeypatch):
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+    config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV, delivery="summary_and_items")
+    notifier = WebhookNotifier(config, console=MagicMock())
+    limited = httpx.Response(429, headers={"Retry-After": "40"})
+    ok = httpx.Response(204)
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.services.webhook.asyncio.sleep", sleep)
+    with patch("src.services.webhook.safe_request", side_effect=[limited, ok, limited, limited, ok]) as request:
+        results = asyncio.run(notifier.send_daily_summary(
+            "# News", [_make_item(title="A"), _make_item(title="B")], 2, "2026-04-24", "en", DailySummarizer()
+        ))
+        assert [r.status for r in results] == [
+            WebhookDeliveryStatus.SUCCESS, WebhookDeliveryStatus.HTTP_FAILURE, WebhookDeliveryStatus.SKIPPED,
+        ]
+        assert request.await_count == 3
+        sleep.assert_awaited_once_with(40)
+        assert asyncio.run(notifier.notify({})).sent  # A new delivery has a fresh budget.
+
+
+def test_rate_limit_retries_are_bounded_even_for_zero_delay(monkeypatch):
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+    notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=MagicMock())
+    with patch("src.services.webhook.safe_request", return_value=httpx.Response(429, headers={"Retry-After": "0"})) as request:
+        assert asyncio.run(notifier.notify({})).status_code == 429
+        assert request.await_count == 4
+
+
 class TestHTTPStatusHandling:
-    def _make_notifier(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        return notifier
-
-    def _cleanup(self):
-        del os.environ[_TEST_URL_ENV]
-
-    def test_2xx_success_prints_response(self):
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"code":0,"msg":"ok"}'
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "status=200" in printed
-            assert '"code":0' not in printed
-            # Success response should be green, not yellow
-            assert "[green]" in printed
-            assert result.status == WebhookDeliveryStatus.SUCCESS
-            assert result.sent is True
-            assert result.status_code == 200
-        self._cleanup()
-
-    def test_2xx_feishu_error_code_prints_yellow_warning(self):
-        """Feishu returns HTTP 200 with code=19001 in body — should be yellow warning."""
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"code":19001,"msg":"param invalid: incoming webhook access token invalid"}'
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "19001" in printed
-            assert "Feishu/Lark" in printed
-            assert "[yellow]" in printed
-            assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
-            assert result.sent is False
-            assert result.status_code == 200
-        self._cleanup()
-
-    def test_2xx_dingtalk_error_code_prints_yellow_warning(self):
-        """DingTalk returns HTTP 200 with errcode=400 in body — should be yellow warning."""
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"errcode":400,"errmsg":"invalid token"}'
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "errcode=400" in printed
-            assert "DingTalk" in printed
-            assert "[yellow]" in printed
-        self._cleanup()
-
-    def test_2xx_slack_ok_false_prints_yellow_warning(self):
-        """Slack returns HTTP 200 with ok=false — should be yellow warning."""
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"ok":false,"error":"invalid_token"}'
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "Slack/Discord" in printed
-            assert "[yellow]" in printed
-        self._cleanup()
-
-    def test_2xx_non_json_body_prints_green(self):
-        """Non-JSON 2xx response body prints as green (no error code check possible)."""
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "status=200" in printed
-            assert "[green]" in printed
-        self._cleanup()
-
-    def test_3xx_redirect_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 301
-        mock_response.text = ""
-        mock_response.headers = {"location": "https://new-url.com"}
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "redirect" in printed.lower()
-        self._cleanup()
-
-    def test_4xx_client_error_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 400
-        mock_response.text = "Bad request"
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "client error" in printed.lower()
-            assert result.status == WebhookDeliveryStatus.HTTP_FAILURE
-            assert result.status_code == 400
-        self._cleanup()
-
-    def test_5xx_server_error_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "Internal server error"
-
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "server error" in printed.lower()
-            assert result.status == WebhookDeliveryStatus.HTTP_FAILURE
-            assert result.status_code == 500
-        self._cleanup()
-
-
-# ── Exception classification ──
-
-
-class TestExceptionClassification:
-    def _make_notifier(self):
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        return notifier
-
-    def _cleanup(self):
-        del os.environ[_TEST_URL_ENV]
-
-    def test_connect_error_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "connection failed" in printed.lower()
-            assert result.status == WebhookDeliveryStatus.NETWORK_FAILURE
-            assert result.error_type == "connect"
-        self._cleanup()
-
-    def test_timeout_exception_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("Timed out"))
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "timed out" in printed.lower()
-            assert result.status == WebhookDeliveryStatus.NETWORK_FAILURE
-            assert result.error_type == "timeout"
-        self._cleanup()
-
-    def test_invalid_url_exception_prints_warning(self):
-        notifier = self._make_notifier()
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(side_effect=httpx.InvalidURL("Bad URL"))
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "invalid" in printed.lower()
-        self._cleanup()
-
-    def test_generic_exception_prints_type_name(self):
-        notifier = self._make_notifier()
-        mock_console = MagicMock()
-
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(side_effect=RuntimeError("Something unexpected"))
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
-
-            notifier.console = mock_console
-            _run_async(notifier.notify({"date": "2026-04-24"}))
-
-            printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-            assert "RuntimeError" in printed
-            assert "unexpectedly" in printed.lower()
-        self._cleanup()
-
-
-# ── Config field validation ──
-
-
-class TestWebhookConfigFieldValidation:
-    def test_invalid_delivery_raises_validation_error(self):
-        with pytest.raises(ValidationError, match="delivery"):
-            WebhookConfig(enabled=True, delivery="invalid_mode")
-
-    def test_invalid_platform_raises_validation_error(self):
-        with pytest.raises(ValidationError, match="platform"):
-            WebhookConfig(enabled=True, platform="unknown_platform")
-
-    def test_invalid_layout_raises_validation_error(self):
-        with pytest.raises(ValidationError, match="layout"):
-            WebhookConfig(enabled=True, layout="html")
-
-    def test_invalid_fallback_layout_raises_validation_error(self):
-        with pytest.raises(ValidationError, match="fallback_layout"):
-            WebhookConfig(enabled=True, fallback_layout="html")
-
-    def test_invalid_overview_position_raises_validation_error(self):
-        with pytest.raises(ValidationError, match="overview_position"):
-            WebhookConfig(enabled=True, overview_position="middle")
-
-    def test_all_valid_values_pass(self):
-        config = WebhookConfig(
-            enabled=True,
-            delivery="summary_and_items",
-            platform="feishu",
-            layout="collapsible",
-            fallback_layout="markdown",
-            overview_position="last",
-        )
-        assert config.delivery == "summary_and_items"
-        assert config.platform == "feishu"
-        assert config.layout == "collapsible"
-        assert config.fallback_layout == "markdown"
-        assert config.overview_position == "last"
-
-    def test_each_valid_platform(self):
-        for p in ["generic", "feishu", "lark", "dingtalk", "slack", "discord"]:
-            config = WebhookConfig(enabled=True, platform=p)
-            assert config.platform == p
+    @pytest.mark.parametrize("body", [
+        '{"code":0,"msg":"ok"}', '{"code":200,"message":"success"}', "OK", '[{"id": 123}]', '"accepted"', "null",
+    ])
+    def test_2xx_success(self, notify, body):
+        mime = "text/plain" if body == "OK" else "application/json"
+        result, printed = notify(httpx.Response(200, text=body, headers={"Content-Type": mime}))
+        assert result.status == WebhookDeliveryStatus.SUCCESS
+        assert result.sent and result.status_code == 200
+        assert "[green]" in printed and "status=200" in printed
+        assert '"code":0' not in printed
+
+    @pytest.mark.parametrize("body,platform,detail", [
+        ({"code": 19001, "msg": "invalid token"}, "Feishu/Lark", "19001"),
+        ({"code": 400, "message": "device key is empty"}, "Feishu/Lark", "400"),
+        ({"errcode": 400, "errmsg": "invalid token"}, "DingTalk", "errcode=400"),
+        ({"ok": False, "error": "invalid_token"}, "Slack/Discord", "invalid_token"),
+    ])
+    def test_2xx_platform_failure(self, notify, body, platform, detail):
+        result, printed = notify(httpx.Response(200, json=body))
+        assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
+        assert not result.sent and result.status_code == 200
+        assert platform in printed and detail in printed and "style='yellow'" in printed
+
+    @pytest.mark.parametrize("outcome", [
+        httpx.Response(200, json={"code": 19001, "msg": "bad [/card] tag"}),
+        httpx.Response(600, text="bad [/card] tag"),
+        UnsafeURLError("bad [/card] tag"),
+        httpx.ConnectError("bad [/card] tag"),
+        httpx.ReadTimeout("bad [/card] tag"),
+        RuntimeError("bad [/card] tag"),
+    ])
+    def test_brackets_in_errors_are_printed_as_text(self, monkeypatch, outcome):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        console = Console(record=True, width=200)
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
+
+        with patch("src.services.webhook.safe_request", AsyncMock(side_effect=[outcome])):
+            result = asyncio.run(notifier.notify({"date": "2026-04-24"}))
+
+        assert not result.sent
+        assert "bad [/card] tag" in " ".join(console.export_text().split())
+
+    def test_2xx_long_platform_error_is_parsed_before_truncation(self, notify, caplog):
+        response = httpx.Response(200, json={"msg": "x" * 600 + "message-tail", "code": 19001})
+        result, printed = notify(response)
+
+        assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
+        assert result.status_code == 200
+        assert "19001" in result.detail
+        assert len(result.detail) <= 500
+        assert "message-tail" not in caplog.text
+        assert "message-tail" not in printed
+
+    @pytest.mark.parametrize("status,warning", [
+        (301, "redirect"), (400, "client error"), (500, "server error"),
+    ])
+    def test_http_failure(self, notify, status, warning):
+        headers = {"location": "https://new-url.com"} if status == 301 else {}
+        result, printed = notify(httpx.Response(status, headers=headers))
+        assert result.status == WebhookDeliveryStatus.HTTP_FAILURE
+        assert result.status_code == status
+        assert warning in printed.lower()
+
+    @pytest.mark.parametrize("error,kind,warning", [
+        (httpx.ConnectError("Connection refused"), "connect", "connection failed"),
+        (httpx.TimeoutException("Too slow"), "timeout", "timed out"),
+        (httpx.InvalidURL("Bad URL"), "invalid_url", "invalid"),
+    ])
+    def test_network_failure(self, notify, caplog, error, kind, warning):
+        result, printed = notify(error)
+        assert result.status == WebhookDeliveryStatus.NETWORK_FAILURE
+        assert result.error_type == kind
+        assert warning in printed.lower()
+        assert str(error) in caplog.text
+
+    def test_unexpected_exception(self, notify):
+        result, printed = notify(RuntimeError("Something unexpected"))
+        assert result.status == WebhookDeliveryStatus.INTERNAL_FAILURE
+        assert result.error_type == "RuntimeError"
+        assert "RuntimeError" in printed and "unexpectedly" in printed.lower()
 
 
 # ── Skip console output ──
+# ── WeCom (企业微信) group robot support ──
 
 
-class TestSkipConsoleOutput:
-    def test_disabled_webhook_prints_warning(self):
-        """When webhook is disabled, notify() prints a yellow warning."""
-        os.environ[_TEST_URL_ENV] = _TEST_URL
-        config = WebhookConfig(enabled=False, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        mock_console = MagicMock()
-        notifier.console = mock_console
+_WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key"
+_WECOM_UPLOAD_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key=test-key&type=file"
+_WECOM_SHORT_SUMMARY = "# Horizon 每日速递 - 2026-12-25\n\n一句话摘要。"
+_WECOM_LONG_SUMMARY = "# Horizon 每日速递 - 2026-12-25\n\n" + "中文内容" * 2000
 
-        _run_async(notifier.notify({"date": "2026-04-24"}))
 
-        mock_console.print.assert_called_once()
-        printed = str(mock_console.print.call_args)
-        assert "disabled" in printed.lower()
-        del os.environ[_TEST_URL_ENV]
+@pytest.mark.usefixtures("webhook_dns")
+class TestWeComWebhook:
+    def _notifier(self, monkeypatch, **kwargs):
+        monkeypatch.setenv("WECOM_TEST_URL", _WECOM_URL)
+        return WebhookNotifier(
+            WebhookConfig(enabled=True, url_env="WECOM_TEST_URL", platform="wecom", **kwargs)
+        )
 
-    def test_empty_url_prints_warning(self):
-        """When URL is empty (env var not set), notify() prints a yellow warning."""
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        os.environ.pop(_TEST_URL_ENV, None)
-        notifier = WebhookNotifier(config)
-        mock_console = MagicMock()
-        notifier.console = mock_console
+    def _messages(self, notifier, summary, items=None):
+        return notifier.build_daily_summary_messages(
+            summary=summary,
+            important_items=items if items is not None else [_make_item(title="头条一"), _make_item(title="头条二")],
+            all_items_count=10,
+            date="2026-12-25",
+            lang="zh",
+            summarizer=DailySummarizer(),
+        )
 
-        _run_async(notifier.notify({"date": "2026-04-24"}))
+    def test_default_markdown_body_when_request_body_omitted(self, monkeypatch):
+        notifier = self._notifier(monkeypatch)
+        preview = notifier.build_preview(
+            {"message_title": "Horizon 2026-12-25 日报", "summary": "hello", "language": "zh"}
+        )
+        body = json.loads(preview["body"])
+        assert body == {
+            "msgtype": "markdown",
+            "markdown": {"content": "Horizon 2026-12-25 日报\n\nhello"},
+        }
 
-        # notify() prints warning when URL is empty
-        assert mock_console.print.call_count >= 1
-        printed = " ".join(str(c) for c in mock_console.print.call_args_list)
-        assert "not set" in printed.lower() or "empty" in printed.lower()
+    def test_short_digest_is_one_markdown_message(self, monkeypatch):
+        notifier = self._notifier(monkeypatch)
+        messages = self._messages(notifier, _WECOM_SHORT_SUMMARY)
+
+        assert [m["message_kind"] for m in messages] == ["summary"]
+        body = json.loads(notifier.build_preview(messages[0])["body"])
+        assert body["msgtype"] == "markdown"
+
+    def test_summary_and_items_respects_overview_position(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, delivery="summary_and_items", overview_position="last")
+        messages = self._messages(notifier, _WECOM_LONG_SUMMARY)
+        assert [m["message_kind"] for m in messages] == ["item", "item", "overview"]
+        assert [m["item_index"] for m in messages[:-1]] == [2, 1]
+
+    def test_markdown_limit_counts_rendered_utf8_bytes(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, request_body={
+            "msgtype": "markdown", "markdown": {"content": "X#{summary}"},
+        })
+        summary = "中" * 1365
+        assert self._messages(notifier, summary)[0]["message_kind"] == "summary"
+        assert self._messages(notifier, summary + "!")[0]["message_kind"] == "wecom_card"
+
+    def test_long_digest_is_one_template_card_not_two_messages(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, published_url="https://example.com/#{date}/#{language}.html")
+        messages = self._messages(notifier, _WECOM_LONG_SUMMARY)
+
+        assert [m["message_kind"] for m in messages] == ["wecom_card"]
+        body = json.loads(notifier.build_preview(messages[0])["body"])
+        card = body["template_card"]
+        assert body["msgtype"] == "template_card"
+        assert card["card_type"] == "text_notice"
+        rows = card["horizontal_content_list"]
+        assert rows[0] == {"keyname": "#1", "value": "头条一", "type": 0}
+        assert rows[1] == {"keyname": "#2", "value": "头条二", "type": 0}
+        assert rows[-1]["type"] == 1
+        assert rows[-1]["url"] == "https://example.com/2026-12-25/zh.html"
+        assert card["card_action"]["type"] == 1
+        assert card["card_action"]["url"] == "https://example.com/2026-12-25/zh.html"
+
+    def test_long_digest_card_contains_attachment_when_no_hosted_url(self, monkeypatch):
+        notifier = self._notifier(monkeypatch)
+        messages = self._messages(notifier, _WECOM_LONG_SUMMARY)
+
+        preview = notifier.build_preview(messages[0])
+        body = json.loads(preview["body"])
+        card = body["template_card"]
+        rows = card["horizontal_content_list"]
+        assert rows[-1] == {
+            "keyname": "完整日报",
+            "value": "Horizon-2026-12-25-zh.md",
+            "type": 2,
+            "media_id": "<uploaded media_id>",
+        }
+        assert card["card_action"]["type"] == 1
+        assert card["card_action"]["url"] == "https://example.com/test"
+        upload = preview["wecom_attachment_upload"]
+        assert upload["url"] == "https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media"
+        assert upload["filename"] == "Horizon-2026-12-25-zh.md"
+
+    @pytest.mark.parametrize("template", ["https://:443/#{date}", "https://example.com/#{unknown}"])
+    def test_card_falls_back_to_first_valid_headline(self, monkeypatch, template):
+        notifier = self._notifier(monkeypatch, published_url=template)
+        invalid = _make_item().model_copy(update={"url": "https://example.org:bad/story"})
+        url = "https://example.org/a(b)?x=1&y=2"
+        message, = self._messages(notifier, _WECOM_LONG_SUMMARY, [invalid, _make_item(url=url)])
+        preview = notifier.build_preview(message)
+        card = json.loads(preview["body"])["template_card"]
+        assert card["card_action"]["url"] == url
+        assert "wecom_attachment_upload" in preview
+
+    def test_long_digest_uploads_attachment_then_sends_card(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, headers="Authorization: Bearer test\nX-Route: group")
+        messages = self._messages(notifier, _WECOM_LONG_SUMMARY)
+        preview = notifier.build_preview(messages[0])
+        assert preview["headers"]["Authorization"] == "<redacted>"
+        assert preview["headers"]["X-Route"] == "group"
+        calls = []
+
+        async def fake_request(client, method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            if "upload_media" in url:
+                return httpx.Response(200, json={"errcode": 0, "errmsg": "ok", "media_id": "MEDIA-1"})
+            return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+        monkeypatch.setattr("src.services.webhook.safe_request", fake_request)
+        result = asyncio.run(notifier.notify(messages[0]))
+
+        assert result.status == WebhookDeliveryStatus.SUCCESS
+        assert len(calls) == 2
+        assert calls[0][1] == _WECOM_UPLOAD_URL
+        assert calls[0][2]["headers"] == {"Authorization": "Bearer test", "X-Route": "group"}
+        assert calls[1][2]["headers"] == {**calls[0][2]["headers"], "Content-Type": "application/json"}
+        filename, payload, content_type = calls[0][2]["files"]["media"]
+        assert filename == "Horizon-2026-12-25-zh.md"
+        assert content_type.startswith("text/markdown")
+        assert len(payload) > 4096
+        assert calls[1][1] == _WECOM_URL
+        body = json.loads(calls[1][2]["content"])
+        assert body["msgtype"] == "template_card"
+        assert body["template_card"]["horizontal_content_list"][-1]["media_id"] == "MEDIA-1"
+        assert body == json.loads(preview["body"].replace("<uploaded media_id>", "MEDIA-1"))
+
+    @pytest.mark.parametrize("reply", [
+        {"errcode": 93000}, {"errcode": 40058, "errmsg": "bad [/media]"}, {"errcode": 0}, [],
+    ])
+    def test_bad_upload_response_stops_before_card(self, monkeypatch, reply):
+        notifier = self._notifier(monkeypatch)
+        request = AsyncMock(return_value=httpx.Response(200, json=reply))
+        monkeypatch.setattr("src.services.webhook.safe_request", request)
+        result = asyncio.run(notifier.notify(self._messages(notifier, _WECOM_LONG_SUMMARY)[0]))
+        assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
+        request.assert_awaited_once()
+
+    def test_long_digest_with_hosted_url_does_not_upload(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, published_url="https://example.com/#{date}/#{language}.html")
+        messages = self._messages(notifier, _WECOM_LONG_SUMMARY)
+        calls = []
+
+        async def fake_request(client, method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+        monkeypatch.setattr("src.services.webhook.safe_request", fake_request)
+        result = asyncio.run(notifier.notify(messages[0]))
+
+        assert result.status == WebhookDeliveryStatus.SUCCESS
+        assert len(calls) == 1
+        assert calls[0][1] == _WECOM_URL
+        body = json.loads(calls[0][2]["content"])
+        assert body["template_card"]["card_action"]["url"] == "https://example.com/2026-12-25/zh.html"
+
+    def test_small_markdown_posts_markdown_directly(self, monkeypatch):
+        notifier = self._notifier(monkeypatch)
+        calls = []
+
+        async def fake_request(client, method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
+
+        monkeypatch.setattr("src.services.webhook.safe_request", fake_request)
+        result = asyncio.run(
+            notifier.notify({"message_title": "t", "summary": "short", "language": "zh"})
+        )
+
+        assert result.status == WebhookDeliveryStatus.SUCCESS
+        assert len(calls) == 1
+        assert calls[0][1] == _WECOM_URL
+        assert json.loads(calls[0][2]["content"])["msgtype"] == "markdown"
+
+    def test_wecom_error_response_is_platform_failure(self, monkeypatch):
+        notifier = self._notifier(monkeypatch)
+        monkeypatch.setattr(
+            "src.services.webhook.safe_request",
+            AsyncMock(return_value=httpx.Response(200, json={"errcode": 93000, "errmsg": "invalid webhook url"})),
+        )
+        result = asyncio.run(notifier.notify({"message_title": "t", "summary": "short"}))
+
+        assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
+        assert "93000" in (result.detail or "")
+
+    def test_wecom_language_filter_only_sends_zh(self, monkeypatch):
+        notifier = self._notifier(monkeypatch, languages=["zh"])
+        assert notifier.build_daily_summary_messages(
+            summary="english", important_items=[_make_item()], all_items_count=1,
+            date="2026-12-25", lang="en", summarizer=DailySummarizer(),
+        ) == []

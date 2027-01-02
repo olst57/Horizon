@@ -9,6 +9,9 @@ permalink: /feed-en.xml
   <link href="{{ '/' | absolute_url }}"/>
   <updated>{{ site.time | date_to_xmlschema }}</updated>
   <id>{{ '/' | absolute_url }}</id>
+  <author>
+    <name>{{ site.title | xml_escape }}</name>
+  </author>
   {% assign en_posts = site.posts | where: "lang", "en" %}
   {% for post in en_posts limit:7 %}
   <entry>
@@ -16,7 +19,7 @@ permalink: /feed-en.xml
     <link href="{{ post.url | absolute_url }}"/>
     <updated>{{ post.date | date_to_xmlschema }}</updated>
     <id>{{ post.url | absolute_url }}</id>
-    <content type="html"><![CDATA[ {{ post.content }} ]]></content>
+    <content type="html" xml:base="{{ post.url | absolute_url | xml_escape }}"><![CDATA[ {{ post.content }} ]]></content>
   </entry>
   {% endfor %}
 </feed>

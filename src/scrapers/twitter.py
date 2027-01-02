@@ -2,23 +2,80 @@
 
 import asyncio
 import logging
-import os
 import time
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import datetime
 from html import unescape
 from typing import List, Optional
 
-from dateutil.parser import isoparse
 import httpx
+from dateutil.parser import isoparse
+from rich.markup import escape
 
+from ..common.environment import getenv
+from ..common.datetime import ensure_utc
+from ..models import Comment, ContentItem, SourceType, TwitterConfig
+from ..processing.content import comment_identity
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, SourceType, TwitterConfig
+from .social import tweet_title
 
 logger = logging.getLogger(__name__)
 
 _APIFY_BASE = "https://api.apify.com/v2"
 _POLL_INTERVAL = 3.0
 _MAX_WAIT = 180
+
+
+def _first_handle(*values: object) -> str:
+    """Skip empty handles after removing whitespace and leading @ signs."""
+    for value in values:
+        handle = str(value or "").strip().lstrip("@").strip()
+        if handle:
+            return handle
+    return ""
+
+
+async def expand_twitter_discussions(
+    items: list[ContentItem],
+    config: TwitterConfig | None,
+    *,
+    icons: dict[str, str],
+    log: Callable[[str], None] | None = None,
+) -> list[ContentItem]:
+    """Fetch replies in rank order and return only tweets with new comments."""
+    if not config or not config.enabled or not config.fetch_reply_text:
+        return []
+
+    tweets = [item for item in items if item.source_type == SourceType.TWITTER]
+    tweets = tweets[:config.max_tweets_to_expand]
+    if not tweets:
+        return []
+
+    if log:
+        log(f"{icons['discussion']} Fetching reply text for {len(tweets)} Twitter items...")
+    if config.mode == "playwright":
+        if log:
+            log("   [yellow]Reply expansion not yet supported in Playwright mode.[/yellow]")
+        return []
+
+    expanded = []
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        scraper = TwitterScraper(config, client)
+        for item in tweets:
+            try:
+                replies = await scraper.fetch_replies_for_item(item)
+                before = len(item.comments)
+                if not scraper.append_discussion_content(item, replies):
+                    continue
+            except Exception as exc:
+                if log:
+                    log(f"   [yellow]{icons['warning']} Reply fetch failed for {escape(item.id)}: {escape(str(exc))}[/yellow]")
+                continue
+
+            expanded.append(item)
+            if log:
+                log(f"   {icons['discussion']} {len(item.comments) - before} replies added to: {escape(item.title[:60])}")
+    return expanded
 
 
 class TwitterScraper(BaseScraper):
@@ -33,13 +90,13 @@ class TwitterScraper(BaseScraper):
         if not self.config.enabled:
             return result
 
-        users = [u.strip().lstrip("@") for u in self.config.users if u.strip()]
+        users = [handle for user in self.config.users if (handle := _first_handle(user))]
         keywords = [k.strip() for k in self.config.keywords if k.strip()]
         if not users and not keywords:
             logger.debug("No Twitter users or keywords configured, skipping.")
             return result
 
-        token = os.environ.get(self.config.apify_token_env)
+        token = getenv(self.config.apify_token_env)
         if not token:
             result.fail("credentials", ValueError(f"Missing environment variable: {self.config.apify_token_env}"))
             return result
@@ -97,12 +154,19 @@ class TwitterScraper(BaseScraper):
                 items.append(parsed)
         return items
 
+    @staticmethod
+    def _apify_headers(token: str) -> dict[str, str]:
+        """Authenticate with the Authorization header so the token stays out of URLs."""
+        return {"Authorization": f"Bearer {token}"}
+
     async def _start_run_with_payload(
         self, token: str, payload: dict
     ) -> tuple[Optional[str], Optional[str]]:
-        url = f"{_APIFY_BASE}/acts/{self.config.actor_id}/runs?token={token}"
+        url = f"{_APIFY_BASE}/acts/{self.config.actor_id}/runs"
         try:
-            resp = await self.client.post(url, json=payload, timeout=30.0)
+            resp = await self.client.post(
+                url, headers=self._apify_headers(token), json=payload, timeout=30.0
+            )
             resp.raise_for_status()
             data = resp.json()["data"]
             run_id = data["id"]
@@ -126,12 +190,15 @@ class TwitterScraper(BaseScraper):
         )
 
     async def _wait_for_run(self, token: str, run_id: str) -> bool:
-        url = f"{_APIFY_BASE}/actor-runs/{run_id}?token={token}"
+        url = f"{_APIFY_BASE}/actor-runs/{run_id}"
+        headers = self._apify_headers(token)
         deadline = time.monotonic() + _MAX_WAIT
         while (remaining := deadline - time.monotonic()) > 0:
             try:
                 async with asyncio.timeout(remaining):
-                    resp = await self.client.get(url, timeout=min(10.0, remaining))
+                    resp = await self.client.get(
+                        url, headers=headers, timeout=min(10.0, remaining)
+                    )
                 if time.monotonic() >= deadline:
                     break
                 resp.raise_for_status()
@@ -142,7 +209,12 @@ class TwitterScraper(BaseScraper):
                     logger.error(f"Apify run {run_id} ended with status: {status}")
                     return False
             except Exception as exc:
-                logger.warning(f"Error polling Apify run {run_id}: {exc}")
+                # Keep polling warnings concise without raw exception text.
+                reason = (
+                    f"HTTP {exc.response.status_code}"
+                    if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                )
+                logger.warning("Error polling Apify run %s: %s", run_id, reason)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 await asyncio.sleep(min(_POLL_INTERVAL, remaining))
@@ -150,9 +222,11 @@ class TwitterScraper(BaseScraper):
         return False
 
     async def _fetch_dataset(self, token: str, dataset_id: str) -> list:
-        url = f"{_APIFY_BASE}/datasets/{dataset_id}/items?token={token}"
+        url = f"{_APIFY_BASE}/datasets/{dataset_id}/items"
         try:
-            resp = await self.client.get(url, timeout=30.0)
+            resp = await self.client.get(
+                url, headers=self._apify_headers(token), timeout=30.0
+            )
             resp.raise_for_status()
             rows = resp.json()
             if not isinstance(rows, list):
@@ -161,12 +235,12 @@ class TwitterScraper(BaseScraper):
         except Exception as exc:
             raise RuntimeError("Failed to fetch Apify dataset") from exc
 
-    async def fetch_replies_for_item(self, item: ContentItem) -> List[str]:
-        """Fetch reply texts for one tweet using scweet search mode."""
+    async def fetch_replies_for_item(self, item: ContentItem) -> List[Comment]:
+        """Fetch reply comments for one tweet using scweet search mode."""
         if not self.config.fetch_reply_text:
             return []
 
-        token = os.environ.get(self.config.apify_token_env)
+        token = getenv(self.config.apify_token_env)
         if not token:
             return []
 
@@ -194,13 +268,13 @@ class TwitterScraper(BaseScraper):
             return []
 
         rows = await self._fetch_dataset(token, dataset_id)
-        return self._extract_reply_lines(item, rows, max_replies)
+        return self._extract_reply_comments(item, rows, max_replies)
 
-    def _extract_reply_lines(self, item: ContentItem, rows: list, max_replies: int) -> List[str]:
-        """Convert scweet rows into compact reply lines."""
+    def _extract_reply_comments(self, item: ContentItem, rows: list, max_replies: int) -> List[Comment]:
+        """Convert scweet rows into ranked, typed reply comments."""
         min_likes = max(self.config.reply_min_likes, 0)
         tweet_id = str(item.metadata.get("tweet_id") or "")
-        own_author = (item.metadata.get("screen_name") or item.author or "").lstrip("@")
+        own_author = _first_handle(item.metadata.get("screen_name"), item.author).lower()
         candidates = []
 
         for row in rows:
@@ -214,13 +288,8 @@ class TwitterScraper(BaseScraper):
                 continue
 
             user = row.get("user") or {}
-            handle = (
-                user.get("handle")
-                or row.get("handle")
-                or user.get("username")
-                or "unknown"
-            )
-            if handle and own_author and handle.lstrip("@").lower() == own_author.lower():
+            handle = _first_handle(user.get("handle"), row.get("handle"), user.get("username")) or "unknown"
+            if handle.lower() == own_author:
                 continue
 
             text = unescape((row.get("text") or "").strip())
@@ -232,33 +301,36 @@ class TwitterScraper(BaseScraper):
             if likes < min_likes:
                 continue
 
-            score = likes * 2 + replies
-            line = f"[@{handle} | ❤️ {likes} | 💬 {replies}] {text[:280]}"
-            candidates.append((score, line))
+            rank = likes * 2 + replies
+            comment = Comment(
+                text=text[:280],
+                author=handle,
+                score=likes,
+                replies=replies,
+                source_type=SourceType.TWITTER,
+            )
+            candidates.append((rank, comment))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
-        return [line for _, line in candidates[:max_replies]]
+        return [comment for _, comment in candidates[:max_replies]]
 
     @staticmethod
-    def append_discussion_content(item: ContentItem, reply_lines: List[str]) -> bool:
-        """Append reply lines under Top Comments marker."""
-        if not reply_lines:
+    def append_discussion_content(item: ContentItem, replies: List[Comment]) -> bool:
+        """Append new replies to the item's typed comments."""
+        if not replies:
             return False
 
-        existing = item.content or ""
-        marker = "--- Top Comments ---"
-        block = "\n".join(reply_lines)
-
-        if marker in existing:
-            if block in existing:
-                return False
-            item.content = existing + "\n" + block
-            return True
-
-        if existing:
-            item.content = existing + f"\n\n{marker}\n" + block
-        else:
-            item.content = f"{marker}\n" + block
+        seen = {comment_identity(comment) for comment in item.comments}
+        added: List[Comment] = []
+        for reply in replies:
+            identity = comment_identity(reply)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            added.append(reply)
+        if not added:
+            return False
+        item.comments.extend(added)
         return True
 
     def _parse_item(self, item: dict, since: datetime) -> Optional[ContentItem]:
@@ -274,10 +346,8 @@ class TwitterScraper(BaseScraper):
             except ValueError:
                 published_at = isoparse(created_at_str)
 
-            if published_at.tzinfo is None:
-                published_at = published_at.replace(tzinfo=timezone.utc)
-
-            if published_at < since:
+            published_at = ensure_utc(published_at)
+            if published_at < ensure_utc(since):
                 return None
 
             tweet_id = str(item.get("id_str") or item.get("id") or "")
@@ -298,14 +368,13 @@ class TwitterScraper(BaseScraper):
             )
 
             user = item.get("user") or {}
-            screen_name = (
-                user.get("screen_name")
-                or user.get("username")
-                or user.get("handle")
-                or item.get("handle")
-                or item.get("username")
-                or "unknown"
-            )
+            screen_name = _first_handle(
+                user.get("screen_name"),
+                user.get("username"),
+                user.get("handle"),
+                item.get("handle"),
+                item.get("username"),
+            ) or "unknown"
             author = user.get("name") or screen_name
 
             text = item.get("full_text") or item.get("text") or ""
@@ -319,16 +388,12 @@ class TwitterScraper(BaseScraper):
                 if permalink and screen_name != "unknown":
                     url = f"https://twitter.com/{screen_name}{permalink}"
                 else:
-                    url = f"https://twitter.com/{screen_name}/status/{tweet_id}"
-
-            title_body = text[:50].replace("\n", " ").strip()
-            if len(text) > 50:
-                title_body += "..."
+                    url = f"https://twitter.com/{screen_name}/status/{numeric_id}"
 
             return ContentItem(
                 id=self._generate_id(SourceType.TWITTER.value, "tweet", numeric_id),
                 source_type=SourceType.TWITTER,
-                title=f"@{screen_name}: {title_body}",
+                title=tweet_title(screen_name, text),
                 url=url,
                 content=text,
                 author=author,

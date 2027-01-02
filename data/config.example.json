@@ -1,7 +1,7 @@
 {
   "ai": {
     "provider": "openai",
-    "model": "gpt-4",
+    "model": "gpt-5.6-sol",
     "api_key_env": "OPENAI_API_KEY",
     "temperature": 0.3,
     "max_tokens": 4096,
@@ -22,6 +22,18 @@
         "topic_dedup": false
       },
       "finance-news": {
+        "threshold": 7.0,
+        "topic_dedup": true
+      },
+      "ai-creator": {
+        "threshold": 7.0,
+        "topic_dedup": true
+      },
+      "flightsim-news": {
+        "threshold": 7.0,
+        "topic_dedup": true
+      },
+      "science-news": {
         "threshold": 7.0,
         "topic_dedup": true
       }
@@ -162,15 +174,6 @@
         }
       ]
     },
-    "ossinsight": {
-      "enabled": false,
-      "period": "past_24_hours",
-      "languages": ["All", "Python", "TypeScript"],
-      "keywords": [],
-      "min_stars": 10,
-      "max_items": 30,
-      "profile": "tech-news"
-    },
     "telegram": {
       "enabled": true,
       "channels": [
@@ -179,6 +182,64 @@
           "enabled": true,
           "fetch_limit": 20,
           "profile": ["tech-news", "finance-news"]
+        }
+      ]
+    },
+    "bluesky": {
+      "enabled": false,
+      "api_base": "https://public.api.bsky.app",
+      "users": [
+        {
+          "handle": "bsky.app",
+          "enabled": true,
+          "fetch_limit": 30,
+          "min_likes": 0,
+          "exclude_replies": true,
+          "exclude_reposts": true,
+          "category": "social",
+          "profile": "tech-news"
+        }
+      ],
+      "keywords": [
+        {
+          "query": "open source LLM",
+          "enabled": true,
+          "fetch_limit": 30,
+          "min_likes": 0,
+          "lang": "en",
+          "sort": "latest",
+          "category": "social",
+          "profile": "tech-news"
+        }
+      ]
+    },
+    "mastodon": {
+      "enabled": false,
+      "default_instance": "mastodon.social",
+      "accounts": [
+        {
+          "acct": "@Gargron@mastodon.social",
+          "enabled": true,
+          "fetch_limit": 40,
+          "min_favourites": 0,
+          "exclude_replies": true,
+          "exclude_reblogs": true,
+          "language": null,
+          "category": "social",
+          "profile": "tech-news"
+        }
+      ],
+      "hashtags": [
+        {
+          "tag": "opensource",
+          "local": false,
+          "enabled": true,
+          "fetch_limit": 40,
+          "min_favourites": 0,
+          "exclude_replies": true,
+          "language": "en",
+          "category": "social",
+          "profile": "tech-news"
         }
       ]
     },
@@ -205,7 +266,12 @@
     }
   },
   "collection": {
-    "time_window_hours": 24
+    "time_window_hours": 24,
+    "filters": {
+      "exclude_keywords": [],
+      "exclude_domains": [],
+      "exclude_authors": []
+    }
   },
   "digest": {
     "max_items": null,

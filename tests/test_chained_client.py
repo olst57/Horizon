@@ -2,14 +2,20 @@
 
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from anthropic import APIConnectionError as AnthropicConnectionError
+from aiohttp import ClientResponseError, ServerDisconnectedError
+from anthropic import APIStatusError as AnthropicStatusError
+from google.genai.errors import ServerError as GeminiServerError
 from openai import APIConnectionError as OpenAIConnectionError
+from openai import APIStatusError as OpenAIStatusError
 
-from src.ai.client import ChainedAIClient, _create_chained_client
-from src.models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS
+from src.ai.client import ChainedAIClient, GeminiClient, _create_chained_client, _OpenAIChatClient, create_ai_client
+from src.models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS, Config
 
 
 class _DummyClient:
@@ -50,6 +56,48 @@ def _make_config(provider: AIProvider, model: str = "m", api_key_env: str = "K")
     )
 
 
+def test_explicit_models_preserve_order_and_isolate_settings(monkeypatch):
+    models = [
+        dict(provider="deepseek", model="deepseek-v4-flash", api_key_env="FIRST"),
+        dict(provider="openai", model="gpt-5-mini", api_key_env="SECOND"),
+        dict(
+            provider="openai", model="qwen3.5", api_key_env="THIRD",
+            base_url="https://example.com/v1", extra_body={"top_k": 10},
+        ),
+    ]
+    config = Config.model_validate({
+        "ai": {"models": models, "temperature": 0.1, "languages": ["zh"]},
+        "sources": {},
+    })
+    restored = Config.model_validate_json(config.model_dump_json())
+    attempts = []
+
+    def factory(cfg):
+        attempts.append(cfg)
+        return _DummyClient(result="ok" if cfg.api_key_env == "THIRD" else "")
+
+    monkeypatch.setattr("src.ai.client._create_single_client", factory)
+    client = create_ai_client(restored.ai)
+    assert not attempts
+    assert asyncio.run(client.complete("sys", "usr")) == "ok"
+    for cfg, expected in zip(attempts, models, strict=True):
+        assert cfg.model_dump(mode="json", include=set(expected)) == expected
+        assert cfg.temperature == 0.1 and cfg.languages == ["zh"]
+    assert attempts[1].base_url is None and attempts[1].extra_body is None
+
+
+def test_explicit_models_reject_empty_and_ambiguous_configs():
+    entry = dict(provider="openai", model="custom", api_key_env="KEY")
+    for ai in (
+        {"models": []},
+        {"models": [dict(entry, model=" ")]},
+        {"models": [entry], **entry},
+        {"models": [entry], "provider_chain": "openai,ollama"},
+    ):
+        with pytest.raises(ValueError):
+            Config.model_validate({"ai": ai, "sources": {}})
+
+
 def test_success_on_first_provider():
     """When first provider succeeds, no fallback occurs."""
     cfg1 = _make_config(AIProvider.OPENAI)
@@ -65,68 +113,122 @@ def test_success_on_first_provider():
     assert len(client2.calls) == 0
 
 
-def test_fallback_on_empty_response():
-    """When first provider returns empty/whitespace, fallback to second."""
-    cfg1 = _make_config(AIProvider.OPENAI)
-    cfg2 = _make_config(AIProvider.OLLAMA)
-    client1 = _DummyClient(result="   ")
-    client2 = _DummyClient(result="fallback ok")
+def test_fallback_on_empty_chat_choices():
+    primary = _make_config(AIProvider.OPENAI)
+    backup = _make_config(AIProvider.OLLAMA)
+    sdk = AsyncMock()
+    sdk.chat.completions.create.return_value = SimpleNamespace(choices=[])
+    fallback = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient(
+        [primary, backup], clients=[_OpenAIChatClient(primary, sdk), fallback]
+    )
 
-    chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
-    result = asyncio.run(chained.complete("sys", "usr"))
-
-    assert result == "fallback ok"
-    assert len(client1.calls) == 1
-    assert len(client2.calls) == 1
-
-
-def test_fallback_on_rate_limit():
-    """When first provider hits 429, fallback to second."""
-    cfg1 = _make_config(AIProvider.OPENAI)
-    cfg2 = _make_config(AIProvider.OLLAMA)
-    client1 = _DummyClient(exc=Exception("429 rate limit exceeded"))
-    client2 = _DummyClient(result="fallback ok")
-
-    chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
-    result = asyncio.run(chained.complete("sys", "usr"))
-
-    assert result == "fallback ok"
-    assert len(client1.calls) == 1
-    assert len(client2.calls) == 1
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+    sdk.chat.completions.create.assert_awaited_once()
+    assert fallback.calls == [("sys", "usr", None, None)]
 
 
-@pytest.mark.parametrize("provider_error", ["openai", "anthropic", "httpx"])
-def test_fallback_on_transport_errors(provider_error):
+@pytest.mark.parametrize(
+    "result, error, backup_provider",
+    [
+        pytest.param("   ", None, AIProvider.OLLAMA, id="blank"),
+        pytest.param(None, Exception("429 rate limit exceeded"), AIProvider.OLLAMA, id="rate-limit"),
+        pytest.param(None, Exception("403 quota exceeded"), AIProvider.GEMINI, id="quota"),
+    ],
+)
+def test_fallback_on_unavailable_provider(result, error, backup_provider):
+    primary = _DummyClient(result=result, exc=error)
+    backup = _DummyClient(result="fallback ok")
+    configs = [_make_config(AIProvider.OPENAI), _make_config(backup_provider)]
+    chained = ChainedAIClient(configs, clients=[primary, backup])
+
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+    assert primary.calls == backup.calls == [("sys", "usr", None, None)]
+
+
+def _connection_errors():
     request = httpx.Request("POST", "https://example.com/v1/chat/completions")
-    error = {
-        "openai": OpenAIConnectionError(request=request),
-        "anthropic": AnthropicConnectionError(request=request),
-        "httpx": httpx.ConnectError("connection refused", request=request),
-    }[provider_error]
-    cfg1 = _make_config(AIProvider.OPENAI)
-    cfg2 = _make_config(AIProvider.OLLAMA)
-    client1 = _DummyClient(exc=error)
-    client2 = _DummyClient(result="fallback ok")
-
-    chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
-    result = asyncio.run(chained.complete("sys", "usr"))
-
-    assert result == "fallback ok"
-    assert len(client1.calls) == 1
-    assert len(client2.calls) == 1
+    return [
+        OpenAIConnectionError(request=request),
+        AnthropicConnectionError(request=request),
+        httpx.ConnectError("connection refused", request=request),
+        ServerDisconnectedError(),
+    ]
 
 
-def test_fallback_on_quota_exceeded():
-    """When first provider quota exhausted, fallback to second."""
-    cfg1 = _make_config(AIProvider.OPENAI)
-    cfg2 = _make_config(AIProvider.GEMINI)
-    client1 = _DummyClient(exc=Exception("403 quota exceeded"))
-    client2 = _DummyClient(result="fallback ok")
+@pytest.mark.parametrize("base_url, expected", [
+    (" https://proxy.example/gemini ", "https://proxy.example/gemini"), (" ", None), (None, None),
+])
+def test_gemini_uses_the_configured_base_url(monkeypatch, base_url, expected):
+    monkeypatch.setenv("K", "key")
+    with patch("google.genai.Client") as sdk:
+        GeminiClient(AIConfig(provider="gemini", model="m", api_key_env="K", base_url=base_url))
+    assert sdk.call_args.kwargs["http_options"].base_url == expected
 
-    chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
-    result = asyncio.run(chained.complete("sys", "usr"))
 
-    assert result == "fallback ok"
+def test_gemini_request_has_a_time_limit(monkeypatch):
+    monkeypatch.setenv("K", "key")
+    monkeypatch.setattr("src.ai.client._GEMINI_TIMEOUT_SECONDS", 0.01)
+    client = GeminiClient(_make_config(AIProvider.GEMINI))
+    monkeypatch.setattr(client.client.aio.models, "generate_content", lambda **kwargs: asyncio.sleep(5))
+
+    with pytest.raises(httpx.ReadTimeout, match="Gemini did not answer within 0.01 seconds"):
+        asyncio.run(client.complete("sys", "usr"))
+    chained = ChainedAIClient([client.config] * 2, clients=[client, _DummyClient(result="fallback ok")])
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+
+
+def _status_error(error_type, status, message):
+    request = httpx.Request("POST", "https://example.com/v1")
+    return error_type(message, response=httpx.Response(status, request=request), body=None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        *_connection_errors(),
+        # DeepSeek's answer when the account has no balance left.
+        _status_error(OpenAIStatusError, 402, "Insufficient Balance"),
+        _status_error(OpenAIStatusError, 500, "Internal Server Error"),
+        _status_error(OpenAIStatusError, 504, "Gateway Timeout"),
+        _status_error(AnthropicStatusError, 529, "Overloaded"),
+        GeminiServerError(500, {"error": {"code": 500, "status": "INTERNAL"}}),
+    ],
+    ids=["openai-connect", "anthropic-connect", "httpx-connect", "aiohttp-disconnect",
+         "openai-402", "openai-500", "openai-504", "anthropic-529", "gemini-500"],
+)
+def test_fallback_on_transport_billing_and_server_errors(error):
+    configs = [_make_config(AIProvider.DEEPSEEK), _make_config(AIProvider.OPENAI)]
+    primary = _DummyClient(exc=error)
+    backup = _DummyClient(result="fallback ok")
+
+    chained = ChainedAIClient(configs, clients=[primary, backup])
+
+    assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+    assert primary.calls == backup.calls == [("sys", "usr", None, None)]
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [
+        (400, "Bad request"),
+        # The status decides, although "exceeded" in the text means quota elsewhere.
+        (400, "context_length_exceeded: maximum context length is 65536 tokens"),
+        (404, "Model not found"),
+        (422, "Invalid parameters"),
+        (600, "Not an HTTP status"),
+    ],
+)
+def test_no_fallback_on_request_errors(status, message):
+    configs = [_make_config(AIProvider.DEEPSEEK), _make_config(AIProvider.OPENAI)]
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, status, message))
+    backup = _DummyClient(result="fallback ok")
+
+    chained = ChainedAIClient(configs, clients=[primary, backup])
+
+    with pytest.raises(OpenAIStatusError):
+        asyncio.run(chained.complete("sys", "usr"))
+    assert backup.calls == []
 
 
 def test_all_providers_fail():
@@ -139,6 +241,121 @@ def test_all_providers_fail():
     chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
     with pytest.raises(RuntimeError, match="All providers failed"):
         asyncio.run(chained.complete("sys", "usr"))
+
+
+def test_fallback_diagnostics_omit_provider_error_bodies(caplog):
+    marker_primary = "fake_marker_0"
+    marker_backup = "fake_marker_1"
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, 429, f"rate limited {marker_primary}"))
+    backup = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient(
+        [_make_config(AIProvider.OPENAI), _make_config(AIProvider.OLLAMA)],
+        clients=[primary, backup],
+    )
+
+    with caplog.at_level("WARNING", logger="src.ai.client"):
+        assert asyncio.run(chained.complete("sys", "usr")) == "fallback ok"
+
+    assert primary.calls == backup.calls == [("sys", "usr", None, None)]
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "openai" in log_text and "ollama" in log_text
+    assert "429" in log_text
+    assert marker_primary not in log_text
+    assert marker_backup not in log_text
+
+
+def test_exhausted_chain_omits_provider_error_bodies(caplog):
+    marker_primary = "fake_marker_0"
+    marker_backup = "fake_marker_1"
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, 429, f"rate limited {marker_primary}"))
+    backup = _DummyClient(exc=_status_error(OpenAIStatusError, 429, f"rate limited {marker_backup}"))
+    chained = ChainedAIClient(
+        [_make_config(AIProvider.OPENAI), _make_config(AIProvider.OLLAMA)],
+        clients=[primary, backup],
+    )
+
+    with caplog.at_level("WARNING", logger="src.ai.client"):
+        with pytest.raises(RuntimeError, match="All providers failed") as caught:
+            asyncio.run(chained.complete("sys", "usr"))
+
+    message = str(caught.value)
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert primary.calls == backup.calls == [("sys", "usr", None, None)]
+    assert "429" in message
+    assert marker_primary not in message and marker_backup not in message
+    assert marker_primary not in log_text and marker_backup not in log_text
+    assert caught.value.__cause__ is None
+
+
+def test_non_retryable_error_keeps_typed_exception():
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, 400, "bad request fake_marker_400"))
+    backup = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient(
+        [_make_config(AIProvider.OPENAI), _make_config(AIProvider.OLLAMA)],
+        clients=[primary, backup],
+    )
+
+    with pytest.raises(OpenAIStatusError, match="fake_marker_400"):
+        asyncio.run(chained.complete("sys", "usr"))
+    assert backup.calls == []
+
+
+def test_cancellation_during_primary_does_not_call_backup():
+    started = asyncio.Event()
+
+    class SlowPrimary(_DummyClient):
+        async def complete(self, system, user, temperature=None, max_tokens=None):
+            self.calls.append((system, user, temperature, max_tokens))
+            started.set()
+            await asyncio.sleep(1)
+            return "primary"
+
+    primary = SlowPrimary()
+    backup = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient(
+        [_make_config(AIProvider.OPENAI), _make_config(AIProvider.OLLAMA)],
+        clients=[primary, backup],
+    )
+
+    async def run():
+        task = asyncio.create_task(chained.complete("sys", "usr"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert len(primary.calls) == 1
+    assert backup.calls == []
+
+
+def test_cancellation_during_fallback_stops_the_backup():
+    backup_started = asyncio.Event()
+
+    class SlowBackup(_DummyClient):
+        async def complete(self, system, user, temperature=None, max_tokens=None):
+            self.calls.append((system, user, temperature, max_tokens))
+            backup_started.set()
+            await asyncio.sleep(1)
+            return "fallback ok"
+
+    primary = _DummyClient(exc=_status_error(OpenAIStatusError, 429, "rate limited"))
+    backup = SlowBackup()
+    chained = ChainedAIClient(
+        [_make_config(AIProvider.OPENAI), _make_config(AIProvider.OLLAMA)],
+        clients=[primary, backup],
+    )
+
+    async def run():
+        task = asyncio.create_task(chained.complete("sys", "usr"))
+        await backup_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert len(primary.calls) == 1
+    assert len(backup.calls) == 1
 
 
 def test_no_fallback_on_unexpected_error():
@@ -157,6 +374,8 @@ def test_no_fallback_on_unexpected_error():
 
 def test_should_fallback_detects_retryable_errors():
     """_should_fallback correctly identifies retryable errors."""
+    bad_request = ClientResponseError(None, (), status=400, message="invalid input")
+    assert not ChainedAIClient._should_fallback(bad_request)
     assert ChainedAIClient._should_fallback(Exception("429 rate limit")) is True
     assert ChainedAIClient._should_fallback(Exception("401 unauthorized")) is True
     assert ChainedAIClient._should_fallback(Exception("403 forbidden")) is True
@@ -165,6 +384,19 @@ def test_should_fallback_detects_retryable_errors():
     assert ChainedAIClient._should_fallback(Exception("503 service unavailable")) is True
     assert ChainedAIClient._should_fallback(Exception("Empty response from provider")) is True
     assert ChainedAIClient._should_fallback(Exception("some random error")) is False
+    assert ChainedAIClient._should_fallback(Exception("Unexpected column 14290")) is False
+    assert ChainedAIClient._should_fallback(Exception("unsupported model v1401")) is False
+
+
+def test_embedded_status_digits_do_not_trigger_provider_fallback():
+    cfg1 = _make_config(AIProvider.OPENAI)
+    cfg2 = _make_config(AIProvider.OLLAMA)
+    client1 = _DummyClient(exc=Exception("Unexpected column 14290"))
+    client2 = _DummyClient(result="fallback ok")
+    chained = ChainedAIClient([cfg1, cfg2], clients=[client1, client2])
+    with pytest.raises(Exception, match="Unexpected column 14290"):
+        asyncio.run(chained.complete("sys", "usr"))
+    assert client2.calls == []
 
 
 def test_lazy_initialization():
@@ -298,7 +530,6 @@ def test_create_chained_client_rejects_unknown_provider():
 
 def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeypatch):
     from pathlib import Path
-    from src.ai.analyzer import ContentAnalyzer
     from src.ai.enricher import ContentEnricher
     from src.models import Config, ContentItem, SourceType
     from src.orchestrator import HorizonOrchestrator
@@ -316,7 +547,7 @@ def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeyp
     profiles = ProfileRegistry.load(Path(__file__).resolve().parents[1] / "profiles", "tech-news")
     orchestrator = HorizonOrchestrator(config, StorageManager(str(tmp_path)), profiles=profiles)
     items = [ContentItem(
-        id=f"rss:test:{i}", source_type=SourceType.RSS, title=f"Story {i}",
+        id=f"rss:test:{i}", source_type=SourceType.RSS, title=f"Story {i}", profile="tech-news",
         url=f"https://example.com/{i}", published_at=datetime.now(timezone.utc),
     ) for i in range(5)]
     active = {"analysis": 0, "enrichment": 0}
@@ -336,14 +567,15 @@ def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeyp
         await sleep(0)
         active[stage] -= 1
 
-    async def analyze(self, item):
-        await process("analysis", self.client)
+    async def analyze(self, **kwargs):
+        await process("analysis", self)
+        return '{"score": 8, "reason": "test", "summary": "test"}'
 
     async def enrich(self, item):
         await process("enrichment", self.client)
 
     monkeypatch.setattr(asyncio, "sleep", record_sleep)
-    monkeypatch.setattr(ContentAnalyzer, "_analyze_item", analyze)
+    monkeypatch.setattr(ChainedAIClient, "complete", analyze)
     monkeypatch.setattr(ContentEnricher, "_enrich_item", enrich)
     asyncio.run(orchestrator.analyze_items(items))
     enriched = asyncio.run(orchestrator.enrich_items(items))

@@ -10,6 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from src.ai.localization import get_labels
 from src.models import WeChatConfig
 from src.services import wechat
 from src.services.wechat import (
@@ -168,13 +169,18 @@ def test_chunking_prefers_paragraphs_then_splits_long_lines():
     assert split_text_chunks("   ", 10) == []
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("lang", ["zh", "en", "ru"])
 @pytest.mark.parametrize("limit", [10, 120, 400])
 def test_budget_reminder_never_exceeds_the_configured_chunk_size(lang, limit):
     chunks = plan_chunks("a" * 1000, limit, lang, remaining=2)
     assert all(len(chunk) <= limit for chunk in chunks)
     if limit >= 120:
         assert "> " in chunks[1]  # Reminder arrives before the estimated budget is exhausted.
+
+
+def test_budget_reminder_is_localized_in_russian():
+    chunks = plan_chunks("a" * 1000, 400, "ru", remaining=2)
+    assert "Ответьте боту любым сообщением" in "".join(chunks)
 
 
 class FakeClient:
@@ -206,6 +212,22 @@ def notifier(tmp_path, monkeypatch, saved=None, fake=None, **config):
     return result, fake
 
 
+@pytest.mark.parametrize("lang, languages, allowed", [
+    ("zh", ["ZH"], True),
+    ("zh_CN", ["en", "zh-CN"], True),
+    ("zh-TW", ["zh_CN"], False),
+    ("zh", ["zh-CN"], False),
+    ("zh", ["zh"], True),
+    ("zh", [], True),
+])
+def test_summary_language_filter_matches_whole_tags(tmp_path, monkeypatch, lang, languages, allowed):
+    sender, fake = notifier(tmp_path, monkeypatch, session(), languages=languages)
+    result = run(sender.send_daily_summary("Briefing", lang))
+    assert result.language_filtered is not allowed
+    assert result.sent is allowed
+    assert len(fake.sent) == int(allowed)
+
+
 def test_send_summary_chunks_and_persists_budget_across_languages(tmp_path, monkeypatch):
     sender, fake = notifier(tmp_path, monkeypatch, session(), chunk_size=400)
     result = run(sender.send_daily_summary("a" * 900, "en"))
@@ -215,6 +237,20 @@ def test_send_summary_chunks_and_persists_budget_across_languages(tmp_path, monk
     assert run(sender.send_daily_summary("中文日报", "zh")).sent
     assert fake.polls == 1
     assert WeChatSession.load(sender.session_path).context_sends == 4
+
+
+def test_budget_reminder_fits_without_spending_an_extra_reply(tmp_path, monkeypatch):
+    fake = FakeClient(fail_after=2)
+    sender, _ = notifier(tmp_path, monkeypatch, session(context_sends=8), fake)
+    limit = sender.config.chunk_size
+    footer = "\n\n> " + get_labels("zh")["wechat_budget_footer"]
+    first, last = "甲" * limit, "乙" * (limit - len(footer))
+
+    result = run(sender.send_daily_summary(f"{first}\n\n{last}", "zh"))
+
+    assert result.sent and result.chunks_sent == 2
+    assert [text for _, text, _ in fake.sent] == [first, last + footer]
+    assert WeChatSession.load(sender.session_path).remaining_budget == 0
 
 
 def test_first_context_is_picked_up_before_readiness_check_and_chat_is_not_answered(tmp_path, monkeypatch):
@@ -274,3 +310,18 @@ def test_disabled_filtered_missing_and_stale_sessions_do_not_send(tmp_path, monk
     sender.session_path.unlink()
     assert run(sender.send_text("x")).status == WeChatDeliveryStatus.SKIPPED
     assert sender.session is None and not fake.sent
+
+
+def test_delivery_failure_escapes_rich_markup(tmp_path, monkeypatch):
+    import io
+    from rich.console import Console
+
+    buf = io.StringIO()
+    error = ILinkError("bad [/red] msg", ret=1, errcode=1)
+    sender, _ = notifier(tmp_path, monkeypatch, session(), FakeClient(send_error=error))
+    sender.console = Console(file=buf, force_terminal=False)
+
+    result = run(sender.send_text("briefing"))
+
+    assert result.status == WeChatDeliveryStatus.PLATFORM_FAILURE
+    assert "bad [/red] msg" in buf.getvalue()

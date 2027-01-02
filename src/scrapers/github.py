@@ -1,11 +1,15 @@
 """GitHub scraper implementation."""
 
-import os
-from datetime import datetime
+import re
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from typing import List, Optional
+from urllib.parse import quote
 import httpx
+from bs4 import BeautifulSoup
 
 from .base import BaseScraper, FetchResult
+from ..common.environment import getenv
 from ..models import ContentItem, SourceType, GitHubSourceConfig
 
 class GitHubScraper(BaseScraper):
@@ -19,7 +23,7 @@ class GitHubScraper(BaseScraper):
             http_client: Shared async HTTP client
         """
         super().__init__({"sources": sources}, http_client)
-        self.token = os.getenv("GITHUB_TOKEN")
+        self.token = getenv("GITHUB_TOKEN")
         self.base_url = "https://api.github.com"
 
     def _get_headers(self) -> dict:
@@ -43,7 +47,7 @@ class GitHubScraper(BaseScraper):
             since: Only fetch items published after this time
 
         Returns:
-            FetchResult: Items and per-user/repository failures
+            FetchResult: Items and per-user, repository or chart failures
         """
         result = FetchResult()
         sources = self.config["sources"]
@@ -53,50 +57,163 @@ class GitHubScraper(BaseScraper):
                 continue
 
             if source.type == "user_events" and source.username:
-                await result.collect(source.username, self._fetch_user_events(source, since))
+                try:
+                    async for items in self._user_event_pages(source, since):
+                        result.items.extend(items)
+                except Exception as exc:
+                    result.fail(source.username, exc)
+                else:
+                    result.successful += 1
             elif source.type == "repo_releases" and source.owner and source.repo:
                 await result.collect(f"{source.owner}/{source.repo}", self._fetch_repo_releases(source, since))
+            elif source.type == "trending":
+                # Failures are keyed by source. Keep the default chart's existing name.
+                period, language, spoken = source.trending_filters()
+                label = "trending"
+                if period != "daily" or language or spoken:
+                    label += f":{period}"
+                if language:
+                    label += f":lang={quote(language, safe='+#')}"
+                if spoken:
+                    label += f":spoken={quote(spoken, safe='')}"
+                await result.collect(label, self._fetch_trending(source, since))
             else:
                 result.fail(source.username or source.repo or source.type, ValueError("Invalid GitHub source configuration"))
 
         return result
 
-    async def _fetch_user_events(
+    async def _fetch_trending(
         self,
         source: GitHubSourceConfig,
         since: datetime,
     ) -> List[ContentItem]:
-        """Fetch public events for a user.
+        """Scrape a GitHub Trending chart (https://github.com/trending).
 
-        Args:
-            source: GitHub source configuration
-            since: Only fetch events after this time
-
-        Returns:
-            List[ContentItem]: Event content items
+        GitHub has no public Trending API, so the trending page is parsed
+        with BeautifulSoup. Optional source filters mirror the filters of
+        the Trending page: ``source.since`` selects the chart (daily,
+        weekly or monthly, default daily), ``source.language`` the
+        programming language (path segment), and ``source.spoken_language``
+        the spoken language (``spoken_language_code`` query parameter).
+        Item ids are date-scoped so a repository that trends on consecutive
+        days re-enters the digest each day. The ``since`` fetch window does
+        not apply: the page is a live snapshot.
         """
-        url = f"{self.base_url}/users/{source.username}/events/public"
-        items = []
-
-        response = await self.client.get(url, headers=self._get_headers(), follow_redirects=True)
+        period, language, spoken = source.trending_filters()
+        url = "https://github.com/trending"
+        if language:
+            url += "/" + quote(language)
+        params = [f"since={period}"]
+        if spoken:
+            params.append(f"spoken_language_code={quote(spoken)}")
+        url += "?" + "&".join(params)
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        response = await self.client.get(url, headers=headers, follow_redirects=True)
         response.raise_for_status()
-        events = response.json()
-
-        for event in events:
-            created_at = datetime.fromisoformat(
-                event["created_at"].replace("Z", "+00:00")
+        soup = BeautifulSoup(response.text, "html.parser")
+        today = datetime.now(timezone.utc).date().isoformat()
+        items: List[ContentItem] = []
+        articles = soup.select("article.Box-row")
+        for article in articles:
+            link = article.select_one("h2 a")
+            href = (link.get("href") or "").strip() if link else ""
+            repo_path = href.strip("/")
+            if repo_path.count("/") != 1:
+                continue
+            owner, _, repo = repo_path.partition("/")
+            desc_el = article.select_one("p")
+            description = desc_el.get_text(" ", strip=True) if desc_el else ""
+            period_el = article.select_one("span.d-inline-block.float-sm-right")
+            stars_period_text = period_el.get_text(" ", strip=True) if period_el else ""
+            digits = re.sub(r"[^\d]", "", stars_period_text)
+            stars_period = int(digits) if digits else None
+            stars_el = article.select_one("a[href*=stargazers]")
+            stars_total = stars_el.get_text(strip=True) if stars_el else ""
+            lang_el = article.select_one("span[itemprop=programmingLanguage]")
+            language = lang_el.get_text(strip=True) if lang_el else ""
+            content_parts = [
+                f"GitHub trending repository ({period}): {owner}/{repo}",
+                f"Description: {description}" if description else "",
+                f"Programming language: {language}" if language else "",
+                f"Total stars: {stars_total}" if stars_total else "",
+                stars_period_text,
+            ]
+            items.append(
+                ContentItem(
+                    id=self._generate_id("github", "trending", f"{today}:{repo_path}"),
+                    source_type=SourceType.GITHUB,
+                    title=f"{owner}/{repo}",
+                    url=f"https://github.com/{repo_path}",
+                    content="\n".join(part for part in content_parts if part) or None,
+                    author=owner,
+                    published_at=datetime.now(timezone.utc),
+                    profile=source.profile,
+                    metadata={
+                        "stars_period": stars_period,
+                        "stars_total": stars_total,
+                        "language": language,
+                        "trending_period": period,
+                        "category": source.category,
+                    },
+                )
             )
-            if created_at < since:
-                continue
-            if event["type"] not in {
-                "PushEvent", "CreateEvent", "ReleaseEvent", "PublicEvent", "WatchEvent"
-            }:
-                continue
-            item = self._parse_event(event, source)
-            if item:
-                items.append(item)
-
+        if not items:
+            # This request asks GitHub for English. Only a real empty chart
+            # should count as a successful fetch with no repositories.
+            heading = soup.select_one("main .blankslate-heading")
+            if not articles and heading and re.search(
+                r"\b(?:no|don['’]t\s+have\s+any)\s+trending\s+repositories\b",
+                heading.get_text(" ", strip=True),
+                re.IGNORECASE,
+            ):
+                return []
+            raise ValueError("Invalid GitHub Trending page")
         return items
+
+    async def _user_event_pages(
+        self,
+        source: GitHubSourceConfig,
+        since: datetime,
+    ) -> AsyncIterator[list[ContentItem]]:
+        """Yield completed pages so a later failure cannot discard earlier events."""
+        url = f"{self.base_url}/users/{source.username}/events/public"
+        seen_ids: set[str] = set()
+        # GitHub's events timeline exposes at most 300 events (100 per page).
+        # Keep the same API endpoint and only use Link to decide whether to continue.
+        for page in range(1, 4):
+            response = await self.client.get(
+                url, headers=self._get_headers(), follow_redirects=True,
+                params={"per_page": 100, "page": page},
+            )
+            response.raise_for_status()
+            items = []
+            has_recent_events = False
+            for event in response.json():
+                created_at = datetime.fromisoformat(
+                    event["created_at"].replace("Z", "+00:00")
+                )
+                if created_at < since:
+                    continue
+                # Even untracked event types tell us the page is still in the window.
+                has_recent_events = True
+                if event["type"] not in {
+                    "PushEvent", "CreateEvent", "ReleaseEvent", "PublicEvent", "WatchEvent"
+                }:
+                    continue
+                item = self._parse_event(event, source)
+                if item and item.id not in seen_ids:
+                    seen_ids.add(item.id)
+                    items.append(item)
+            yield items
+            if not has_recent_events or "next" not in response.links:
+                break
 
     def _parse_event(self, event: dict, source: GitHubSourceConfig) -> Optional[ContentItem]:
         """Parse GitHub event into ContentItem.
@@ -118,9 +235,17 @@ class GitHubScraper(BaseScraper):
 
         # Generate title and content based on event type
         if event_type == "PushEvent":
-            commits = event["payload"].get("commits", [])
-            title = f"{username} pushed {len(commits)} commit(s) to {repo_name}"
-            content = "\n".join([c.get("message", "") for c in commits[:3]])
+            payload = event["payload"]
+            commits = payload.get("commits") or []
+            if commits:
+                title = f"{username} pushed {len(commits)} commit(s) to {repo_name}"
+                content = "\n".join([c.get("message", "") for c in commits[:3]])
+            else:
+                # The public Events API no longer sends commits for PushEvent,
+                # so don't report "0 commit(s)".
+                ref = str(payload.get("ref") or "").removeprefix("refs/heads/")
+                title = f"{username} pushed to {repo_name}" + (f" ({ref})" if ref else "")
+                content = ""
         elif event_type == "CreateEvent":
             ref_type = event["payload"].get("ref_type", "repository")
             title = f"{username} created {ref_type} in {repo_name}"
@@ -139,6 +264,14 @@ class GitHubScraper(BaseScraper):
         else:
             return None
 
+        metadata = {
+            "event_type": event_type,
+            "repo": repo_name,
+            "category": source.category,
+        }
+        if event_type == "WatchEvent" and username:
+            metadata["github_starred_by"] = [username]
+
         return ContentItem(
             id=self._generate_id("github", "event", event_id),
             source_type=SourceType.GITHUB,
@@ -148,11 +281,7 @@ class GitHubScraper(BaseScraper):
             author=username,
             published_at=created_at,
             profile=source.profile,
-            metadata={
-                "event_type": event_type,
-                "repo": repo_name,
-                "category": source.category,
-            }
+            metadata=metadata,
         )
 
     async def _fetch_repo_releases(

@@ -1,18 +1,20 @@
 """Twitter scraper using Playwright + Cookie (replaces Apify)."""
 
 import asyncio
-import glob
 import hashlib
 import json
 import logging
-import os
 import random
-from datetime import datetime, timezone
+from datetime import datetime
+from html import escape, unescape
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
+from ..common.environment import getenv
+from ..common.datetime import parse_timestamp
 from ..models import ContentItem, SourceType, TwitterConfig
 from .base import BaseScraper, FetchResult
+from .social import tweet_title
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +30,9 @@ except ImportError:
 
 
 def _get_proxy() -> str:
-    """Resolve proxy from common env vars (PROXY, http_proxy, all_proxy)."""
-    for key in ("PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        val = os.getenv(key, "").strip()
+    """Resolve proxy from common env vars (PROXY, HTTPS_PROXY, http_proxy, all_proxy)."""
+    for key in ("PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = getenv(key, "").strip()
         if val:
             return val
     return ""
@@ -56,6 +58,47 @@ def _load_browser_cookies(file_path: str) -> list[dict]:
             pc["expires"] = c["expirationDate"]
         pw_cookies.append(pc)
     return pw_cookies
+
+
+def _load_valid_cookie_sets(
+    cookie_files: list[Path], result: FetchResult
+) -> list[tuple[int, list[dict]]]:
+    """Load usable cookie files while retaining diagnostics for invalid files."""
+    valid_cookie_sets = []
+    for cookie_index, cookie_file in enumerate(cookie_files):
+        try:
+            cookies = _load_browser_cookies(str(cookie_file))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result.fail(
+                f"cookie_file_{cookie_index + 1}",
+                ValueError(f"Invalid cookie file ({type(exc).__name__})"),
+            )
+            logger.warning(
+                "Skipping invalid Twitter cookie file #%d (%s)",
+                cookie_index + 1,
+                type(exc).__name__,
+            )
+            continue
+        valid_cookie_sets.append((cookie_index, cookies))
+    return valid_cookie_sets
+
+
+def _full_text(tweet: dict) -> str:
+    """Return the whole post, since X shortens long posts and reposts in ``full_text``."""
+    legacy = tweet["legacy"]
+    text = legacy["full_text"]
+    try:
+        original = (legacy.get("retweeted_status_result") or {}).get("result") or {}
+        original = original.get("tweet") or original  # Posts with limited visibility are wrapped.
+        if ((original.get("legacy") or {}).get("full_text") or "").strip():
+            prefix, separator, _ = text.partition(": ")
+            if separator and prefix.startswith("RT @"):
+                return f"{prefix}: {_full_text(original)}"
+        note = ((tweet.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+        # Unlike full_text, notes are not HTML-escaped. Escape them so both decode the same way.
+        return escape((note.get("text") or "").strip(), quote=False) or text
+    except AttributeError:  # An unexpected shape must not lose this post or the ones after it.
+        return text
 
 
 class TwitterPlaywrightScraper(BaseScraper):
@@ -113,6 +156,10 @@ class TwitterPlaywrightScraper(BaseScraper):
         failed_users: list[tuple[str, int]] = []
         lock = asyncio.Lock()
 
+        valid_cookie_sets = _load_valid_cookie_sets(cookie_files, result)
+        if not valid_cookie_sets:
+            return
+
         async with Stealth().use_async(async_playwright()) as p:  # type: ignore[union-attr]
             launch_kwargs: dict = {"headless": True}
             proxy = _get_proxy()
@@ -121,12 +168,12 @@ class TwitterPlaywrightScraper(BaseScraper):
             browser = await p.chromium.launch(**launch_kwargs)
 
             contexts = []
-            for i, cf in enumerate(cookie_files):
-                cookies = _load_browser_cookies(str(cf))
+            context_cookie_numbers: list[int] = []
+            for cookie_index, cookies in valid_cookie_sets:
                 ctx = await browser.new_context(
                     user_agent=(
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/13{i}.0.0.0 Safari/537.36"
+                        f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/13{cookie_index}.0.0.0 Safari/537.36"
                     ),
                     viewport={"width": 1280, "height": 800},
                     locale="en-US",
@@ -136,6 +183,7 @@ class TwitterPlaywrightScraper(BaseScraper):
                 if cookies:
                     await ctx.add_cookies(cookies)
                 contexts.append(ctx)
+                context_cookie_numbers.append(cookie_index + 1)
 
             # Warm-up each context by visiting x.com/home
             for i, ctx in enumerate(contexts):
@@ -143,9 +191,13 @@ class TwitterPlaywrightScraper(BaseScraper):
                 try:
                     await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=15000)
                     await asyncio.sleep(2)
-                    logger.info("Cookie #%d warm-up done", i + 1)
+                    logger.info("Cookie #%d warm-up done", context_cookie_numbers[i])
                 except Exception as exc:
-                    logger.warning("Cookie #%d warm-up failed: %s", i + 1, exc)
+                    logger.warning(
+                        "Cookie #%d warm-up failed: %s",
+                        context_cookie_numbers[i],
+                        type(exc).__name__,
+                    )
                 finally:
                     await page.close()
 
@@ -166,7 +218,11 @@ class TwitterPlaywrightScraper(BaseScraper):
                         await asyncio.sleep(30)
                         consecutive_failures = 0
 
-                    logger.info("Scraping @%s with cookie #%d...", username, context_idx + 1)
+                    logger.info(
+                        "Scraping @%s with cookie #%d...",
+                        username,
+                        context_cookie_numbers[context_idx],
+                    )
                     tweets = await self._scrape_user(ctx, username, since)
 
                     if tweets is not None:
@@ -217,17 +273,20 @@ class TwitterPlaywrightScraper(BaseScraper):
         """Scrape a single user's tweets via GraphQL interception."""
         page = await ctx.new_page()
         graphql_tweets: list[dict] = []
+        timeline_loaded = False
 
         async def handle_response(response):
-            if "UserTweets" not in response.url and "UserByScreenName" not in response.url:
+            nonlocal timeline_loaded
+            if "UserTweets" not in response.url:
                 return
             try:
                 data = await response.json()
 
                 def extract_tweets(obj):
                     if isinstance(obj, dict):
-                        if obj.get("rest_id") and obj.get("legacy"):
-                            legacy = obj["legacy"]
+                        legacy = obj.get("legacy")
+                        # Accounts and link cards also have these two fields, but no post text.
+                        if obj.get("rest_id") and isinstance(legacy, dict) and legacy.get("full_text"):
                             media_entities = (
                                 legacy.get("extended_entities", {}).get("media", [])
                                 or legacy.get("entities", {}).get("media", [])
@@ -239,7 +298,7 @@ class TwitterPlaywrightScraper(BaseScraper):
                             ]
                             tweet = {
                                 "tweet_id": obj["rest_id"],
-                                "text": legacy.get("full_text", ""),
+                                "text": _full_text(obj),
                                 "datetime_raw": legacy.get("created_at", ""),
                                 "is_retweet": (
                                     "retweeted_status_result" in obj.get("core", {})
@@ -253,16 +312,20 @@ class TwitterPlaywrightScraper(BaseScraper):
                             except (ValueError, TypeError):
                                 tweet["datetime"] = tweet["datetime_raw"]
                             graphql_tweets.append(tweet)
+                            return
+                        for key, v in obj.items():
                             # Nested quote/retweet records belong to other authors,
                             # not separate posts by the requested timeline owner.
-                            return
-                        for v in obj.values():
-                            extract_tweets(v)
+                            if key not in ("quoted_status_result", "retweeted_status_result"):
+                                extract_tweets(v)
                     elif isinstance(obj, list):
                         for item in obj:
                             extract_tweets(item)
 
                 extract_tweets(data)
+                result = ((data.get("data") or {}).get("user") or {}).get("result") or {}
+                if not data.get("errors") and (result.get("timeline") or result.get("timeline_v2")):
+                    timeline_loaded = True
             except Exception as exc:
                 logger.debug("GraphQL parse error: %s", exc)
 
@@ -312,7 +375,8 @@ class TwitterPlaywrightScraper(BaseScraper):
             if body_text and any(k in body_text.lower() for k in ("log in", "sign up", "create account")):
                 logger.warning("  -> @%s page shows login gate — cookie may be invalid", username)
 
-            while (asyncio.get_event_loop().time() - start_time) < 60:
+            finished = False
+            while True:
                 if graphql_tweets:
                     result = []
                     seen = set()
@@ -335,6 +399,10 @@ class TwitterPlaywrightScraper(BaseScraper):
                     logger.info("  -> @%s: intercepted %d tweets but all outside time window", username, len(graphql_tweets))
                     return []
 
+                # Checked after the posts, so that those from the last scroll still count.
+                if finished or (asyncio.get_event_loop().time() - start_time) >= 60:
+                    break
+
                 # Check for error pages
                 body_text = await page.evaluate("document.body ? document.body.innerText : ''")
                 if body_text and any(
@@ -352,10 +420,9 @@ class TwitterPlaywrightScraper(BaseScraper):
                 at_bottom = await page.evaluate(
                     "window.innerHeight + window.scrollY >= document.body.scrollHeight"
                 )
-                if at_bottom and (asyncio.get_event_loop().time() - start_time) > 20:
-                    break
+                finished = at_bottom and (asyncio.get_event_loop().time() - start_time) > 20
 
-            if not graphql_tweets:
+            if not timeline_loaded:
                 logger.warning("  -> @%s: no GraphQL data intercepted (cookie or page issue)", username)
                 return None
             return []
@@ -373,26 +440,18 @@ class TwitterPlaywrightScraper(BaseScraper):
             if not tweet_id:
                 return None
 
-            text = tweet.get("text", "")
+            text = unescape(tweet.get("text") or "")  # X escapes &, < and > in post text
             if not text:
                 return None
 
-            created_at_raw = tweet.get("datetime", "")
-            try:
-                published_at = datetime.fromisoformat(created_at_raw)
-                if published_at.tzinfo is None:
-                    published_at = published_at.replace(tzinfo=timezone.utc)
-            except (ValueError, TypeError):
+            published_at = parse_timestamp(tweet.get("datetime"))
+            if published_at is None:
                 return None
-
-            title_body = text[:50].replace("\n", " ").strip()
-            if len(text) > 50:
-                title_body += "..."
 
             return ContentItem(
                 id=self._generate_id(SourceType.TWITTER.value, "tweet", tweet_id),
                 source_type=SourceType.TWITTER,
-                title=f"@{username}: {title_body}",
+                title=tweet_title(username, text),
                 url=f"https://x.com/{username}/status/{tweet_id}",
                 content=text,
                 author=username,

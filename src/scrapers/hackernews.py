@@ -5,23 +5,13 @@ from datetime import datetime, timezone
 from typing import List, Optional
 import asyncio
 import httpx
-from bs4 import BeautifulSoup
 
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, SourceType, HackerNewsConfig
+from ..common.html import html_to_text
+from ..models import Comment, ContentItem, SourceType, HackerNewsConfig
 
 # Max top-level comments to fetch per story
 TOP_COMMENTS_LIMIT = 5
-
-
-def _html_text(value: str) -> str:
-    """Decode HN HTML while retaining paragraph, line, and code boundaries."""
-    soup = BeautifulSoup(value, "html.parser")
-    for br in soup.find_all("br"):
-        br.replace_with("\n")
-    for block in soup.find_all(("p", "div", "li", "pre", "blockquote")):
-        block.append("\n\n")
-    return soup.get_text().strip("\r\n")
 
 
 class HackerNewsScraper(BaseScraper):
@@ -90,24 +80,21 @@ class HackerNewsScraper(BaseScraper):
         author = story.get("by", "unknown")
         published_at = datetime.fromtimestamp(story["time"], tz=timezone.utc)
 
-        # Build content: original text + top comments
-        parts = []
-        if story.get("text"):
-            parts.append(_html_text(story["text"]))
-
-        if comments:
-            parts.append("\n--- Top Comments ---")
-            for c in comments:
-                commenter = c.get("by", "anon")
-                text = c.get("text", "")
-                # HN text is HTML; decode entities along with removing markup.
-                text = _html_text(text)
-                # Truncate very long comments
-                if len(text) > 500:
-                    text = text[:497] + "..."
-                parts.append(f"[{commenter}]: {text}")
-
-        content = "\n\n".join(parts)
+        content = html_to_text(story.get("text") or "", expand_shortened_links=True)
+        parsed_comments: List[Comment] = []
+        for c in comments:
+            # HN text is HTML; decode entities along with removing markup.
+            text = html_to_text(c.get("text", ""), expand_shortened_links=True)
+            # Truncate very long comments
+            if len(text) > 500:
+                text = text[:497] + "..."
+            parsed_comments.append(
+                Comment(
+                    text=text,
+                    author=c.get("by") or "anon",
+                    source_type=SourceType.HACKERNEWS,
+                )
+            )
         hn_discussion_url = f"https://news.ycombinator.com/item?id={story_id}"
 
         return ContentItem(
@@ -115,7 +102,8 @@ class HackerNewsScraper(BaseScraper):
             source_type=SourceType.HACKERNEWS,
             title=title,
             url=url,
-            content=content,
+            content=content or None,
+            comments=parsed_comments,
             author=author,
             published_at=published_at,
             profile=self.config.get("profile"),

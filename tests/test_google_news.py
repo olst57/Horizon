@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import pytest
 
 from src.models import GoogleNewsConfig
 from src.scrapers.google_news import GoogleNewsScraper
@@ -44,7 +45,9 @@ def _item(
 
 def _mock_client(text: str) -> AsyncMock:
     response = MagicMock()
+    response.status_code = 200
     response.text = text
+    response.content = text.encode("utf-8")
     response.raise_for_status.return_value = None
     client = AsyncMock()
     client.get.return_value = response
@@ -102,6 +105,12 @@ def test_parses_feed_into_content_items() -> None:
         pub="Sat, 27 Jun 2026 13:00:00 GMT",
         source="Other",
     )
+    items_xml = items_xml.replace(
+        "Summary text",
+        '<![CDATA[<ol><li><a href="https://example.com">R&amp;D</a>&nbsp;News</li>'
+        '<li>Latency &lt; 10ms</li></ol>]]>',
+        1,
+    )
     client = _mock_client(_feed(items_xml))
     config = GoogleNewsConfig(
         enabled=True, query="ai", profile="google-news-profile"
@@ -113,6 +122,8 @@ def test_parses_feed_into_content_items() -> None:
     assert len(items) == 2
     first = items[0]
     assert first.title == "Headline One - Publisher"
+    assert first.content == "R&D News\n\nLatency < 10ms"
+    assert items[1].content == "Summary text"
     assert str(first.url) == "https://example.com/a"
     assert first.published_at == datetime(2026, 6, 27, 12, 0, 0, tzinfo=timezone.utc)
     assert first.id.startswith("google_news:article:")
@@ -121,33 +132,17 @@ def test_parses_feed_into_content_items() -> None:
     assert first.profile == "google-news-profile"
 
 
-def test_disabled_config_returns_empty() -> None:
-    client = _mock_client(_feed(_item("Foo", "https://example.com/a")))
-    config = GoogleNewsConfig(enabled=False, query="ai")
-    scraper = GoogleNewsScraper(config, client)
-
+@pytest.mark.parametrize("enabled, query", [(False, "ai"), (True, "   ")])
+def test_disabled_or_blank_query_skips_request(enabled, query):
+    client = AsyncMock()
+    scraper = GoogleNewsScraper(GoogleNewsConfig(enabled=enabled, query=query), client)
     assert asyncio.run(scraper.fetch(_now())).items == []
-
-
-def test_empty_query_returns_empty() -> None:
-    client = _mock_client(_feed(_item("Foo", "https://example.com/a")))
-    config = GoogleNewsConfig(enabled=True, query="   ")
-    scraper = GoogleNewsScraper(config, client)
-
-    assert asyncio.run(scraper.fetch(_now())).items == []
+    client.get.assert_not_awaited()
 
 
 def test_http_error_returns_empty() -> None:
     client = AsyncMock()
     client.get.side_effect = httpx.HTTPError("boom")
-    config = GoogleNewsConfig(enabled=True, query="ai")
-    scraper = GoogleNewsScraper(config, client)
-
-    assert asyncio.run(scraper.fetch(_now())).items == []
-
-
-def test_empty_feed_returns_empty() -> None:
-    client = _mock_client(_feed(""))
     config = GoogleNewsConfig(enabled=True, query="ai")
     scraper = GoogleNewsScraper(config, client)
 
@@ -195,6 +190,12 @@ def test_precise_since_filter_runs_before_max_results_cap() -> None:
     assert [item.title for item in result.items] == ["Current"]
 
 
-def test_date_without_timezone_is_explicitly_utc() -> None:
-    result = GoogleNewsScraper._parse_date({"published": "27 Jun 2026 12:00:00"})
-    assert result == datetime(2026, 6, 27, 12, tzinfo=timezone.utc)
+@pytest.mark.parametrize("dates", [
+    {"published": "27 Jun 2026 12:00:00"},
+    {"published": "invalid", "updated": "27 Jun 2026 17:30:00 +0530"},
+    {"created_parsed": (2026, 6, 27, 12, 0, 0, 5, 178, 0)},
+])
+def test_entry_dates_are_normalized_to_utc(dates):
+    scraper = GoogleNewsScraper(GoogleNewsConfig(enabled=True, query="ai"), AsyncMock())
+    item = scraper._entry_to_item({"title": "Update", "link": "https://example.com/news", **dates})
+    assert item.published_at.isoformat() == "2026-06-27T12:00:00+00:00"

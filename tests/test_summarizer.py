@@ -1,9 +1,18 @@
 """Unit tests for daily summary rendering."""
 
 import asyncio
+import html
+import re
 from datetime import datetime, timezone
+from pathlib import Path
+from xml.etree import ElementTree
 
-from src.ai.summarizer import DailySummarizer
+import markdown
+import pytest
+from bs4 import BeautifulSoup
+
+from src.ai.markdown_utils import clean_app_summary_markdown
+from src.ai.summarizer import LABELS, DailySummarizer, _escape_markdown
 from src.models import (
     ArtifactSource,
     ClassificationResult,
@@ -14,6 +23,7 @@ from src.models import (
     ProcessingResult,
     SourceType,
 )
+from src.processing import ProfileRegistry
 
 
 def _run_async(coro):
@@ -60,6 +70,20 @@ def _make_item(idx: int) -> ContentItem:
     return item
 
 
+@pytest.mark.parametrize("event,author,names,expected", [
+    ("WatchEvent", "Alice", ["Alice"], "Alice"),
+    ("WatchEvent", "Alice", ["Alice", "alice", "bob"], "⭐ Alice, bob"),
+    ("PushEvent", "carol", ["Alice", "bob"], "carol · ⭐ Alice, bob"),
+])
+def test_github_star_source_line(event, author, names, expected):
+    item = _make_item(1)
+    item.source_type = SourceType.GITHUB
+    item.author = author
+    item.metadata = {"event_type": event, "github_starred_by": names}
+    digest = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1, "en"))
+    assert f"github · {expected} · Apr 25" in digest
+
+
 def test_generate_webhook_overview_lists_items_without_full_details():
     summarizer = DailySummarizer()
     items = [_make_item(1), _make_item(2)]
@@ -93,19 +117,18 @@ def test_generate_webhook_item_renders_single_item_detail():
     assert "**Tags**: `#AI`, `#News`" in result
 
 
-def test_generate_webhook_item_includes_discussion_link_when_distinct():
-    summarizer = DailySummarizer()
+@pytest.mark.parametrize(
+    "language, url, label",
+    [
+        ("en", "https://news.ycombinator.com/item?id=1", "tester · Apr 25, 08:00 · [Discussion]"),
+        ("zh", "https://www.reddit.com/r/python/comments/abc123/test/", "[社区讨论]"),
+    ],
+)
+def test_generate_webhook_item_localizes_discussion_link(language, url, label):
     item = _make_item(1)
-    item.metadata["discussion_url"] = "https://news.ycombinator.com/item?id=1"
-
-    result = summarizer.generate_webhook_item(
-        item,
-        language="en",
-        index=1,
-        total=1,
-    )
-
-    assert "tester · Apr 25, 08:00 · [Discussion](https://news.ycombinator.com/item?id=1)" in result
+    item.metadata["discussion_url"] = url
+    result = DailySummarizer().generate_webhook_item(item, language=language, index=1, total=1)
+    assert f"{label}({url})" in result
 
 
 def test_generate_webhook_item_omits_discussion_link_when_same_as_item_url():
@@ -121,21 +144,6 @@ def test_generate_webhook_item_omits_discussion_link_when_same_as_item_url():
     )
 
     assert "[Discussion](https://example.com/items/1)" not in result
-
-
-def test_generate_webhook_item_uses_localized_discussion_label():
-    summarizer = DailySummarizer()
-    item = _make_item(1)
-    item.metadata["discussion_url"] = "https://www.reddit.com/r/python/comments/abc123/test/"
-
-    result = summarizer.generate_webhook_item(
-        item,
-        language="zh",
-        index=1,
-        total=1,
-    )
-
-    assert "[社区讨论](https://www.reddit.com/r/python/comments/abc123/test/)" in result
 
 
 def test_generate_summary_zh_uses_localized_selection_header_and_numeric_date():
@@ -155,6 +163,198 @@ def test_generate_summary_zh_uses_localized_selection_header_and_numeric_date():
     assert "rss · tester · 4月25日 08:00" in result
     assert "From 10 items" not in result
     assert "Apr 25, 08:00" not in result
+
+
+@pytest.fixture(scope="module")
+def localized_summarizer():
+    profiles = ProfileRegistry.load(Path(__file__).resolve().parents[1] / "profiles", "tech-news")
+    return DailySummarizer(profile_names=profiles.names)
+
+
+def _localized_digest(summarizer, language, title, body):
+    item = _make_item(1)
+    item.processing.artifacts[language] = ContentArtifact(
+        language=language,
+        title=title,
+        blocks=[ContentBlock(id="summary", title="Summary", content=body, primary=True)],
+        sources=[ArtifactSource(id="source-1", title="Original", url="https://example.com/source")],
+    )
+    item.metadata["discussion_url"] = "https://example.com/discussion"
+    return _run_async(summarizer.generate_summary([item], "2026-04-25", 10, language))
+
+
+def test_russian_summary_uses_localized_labels_and_artifact(localized_summarizer):
+    result = _localized_digest(localized_summarizer, "ru", "Новая версия", "Описание новости.")
+    assert result.startswith("# Ежедневный дайджест Horizon - 2026-04-25")
+    assert "> Отобрано 1 из 10 материалов." in result
+    assert "## Новости технологий\n" in result
+    assert "[Новая версия](https://example.com/items/1)" in result
+    assert "Описание новости." in result
+    assert "25.04.2026 08:00 · [Обсуждение](https://example.com/discussion)" in result
+    assert "<summary>Ссылки</summary>" in result
+    assert "**Теги**: `#AI`, `#News`" in result
+
+
+def test_french_summary_uses_localized_labels_and_artifact(localized_summarizer):
+    result = _localized_digest(localized_summarizer, "fr", "Nouvelle version", "Description de la nouvelle.")
+    assert result.startswith("# Briefing quotidien Horizon - 2026-04-25")
+    assert "> Contenus importants sélectionnés : 1 sur 10 éléments." in result
+    assert "## Actualités technologiques\n" in result
+    assert "[Nouvelle version](https://example.com/items/1)" in result
+    assert "Description de la nouvelle." in result
+    assert "25/04/2026 08:00 · [Discussion](https://example.com/discussion)" in result
+    assert "<summary>Références</summary>" in result
+    assert "**Étiquettes**: `#AI`, `#News`" in result
+
+
+def _with_background_block(item: ContentItem, language: str, title: str, content: str) -> None:
+    item.processing.artifacts[language] = ContentArtifact(
+        language=language,
+        title=title,
+        blocks=[
+            ContentBlock(id="summary", title="Summary", content=content, primary=True),
+            ContentBlock(id="background", title=title, content=content),
+        ],
+        sources=[
+            ArtifactSource(id="source-1", title="Original source", url="https://example.com/source")
+        ],
+    )
+
+
+def test_arabic_summary_uses_localized_labels_and_artifact(localized_summarizer):
+    item = _make_item(1)
+    _with_background_block(item, "ar", "الخلفية", "وصف الخبر.")
+    item.metadata["discussion_url"] = "https://example.com/discussion"
+
+    result = _run_async(localized_summarizer.generate_summary([item], "2026-04-25", 10, language="ar"))
+
+    assert result.startswith("# نشرة Horizon اليومية - 2026-04-25")
+    assert "> المواد المهمة المختارة: 1 من أصل 10." in result
+    assert "## أخبار التقنية\n" in result
+    assert "**الخلفية:** وصف الخبر." in result
+    assert "「" not in result
+    # Only the author needs isolation; keep the source, date and discussion link in order.
+    assert "\nrss · \u2066tester\u2069 · 25/04/2026 08:00 · [النقاش](https://example.com/discussion)" in result
+    assert "<summary>المراجع</summary>" in result
+    # Tags, source metadata and English source titles are isolated; Arabic text is left alone.
+    assert "**الوسوم**: \u2068`#AI`\u2069، \u2068`#News`\u2069" in result
+    assert ">\u2066Original source\u2069</a>" in result
+    assert "\u2066الخلفية" not in result
+
+
+@pytest.mark.parametrize("language,title,lead", [
+    ("ar", "الخلفية", "**الخلفية:**"),
+    ("ar", "لماذا يهم الآن؟", "**لماذا يهم الآن؟**"),
+    ("ar", "انتبه!", "**انتبه\\!**"),
+    ("ar", " لماذا يهم الآن؟ ", "**لماذا يهم الآن؟**"),
+    ("ar", "الخلفية ", "**الخلفية:**"),
+    ("ar", "Why now?", "**\u2066Why now?\u2069**"),
+    ("en", "Why now?", "**「Why now?」**"),
+])
+def test_block_title_punctuation_is_not_doubled(language, title, lead):
+    item = _make_item(1)
+    _with_background_block(item, language, title, "النص.")
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 10, language=language))
+
+    assert f"\n{lead} النص." in result
+
+
+def test_arabic_summary_isolates_text_that_was_not_translated():
+    item = _make_item(1)
+    item.processing.artifacts.clear()
+    item.title = "What's new?"
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 10, language="ar"))
+
+    assert "[\u2066What's new?\u2069](#item-" in result
+    assert "### [\u2066What's new?\u2069](https://example.com/items/1)" in result
+    assert "\n\u2066Summary for item 1.\u2069\n" in result
+
+
+def test_arabic_summary_isolates_an_english_block():
+    item = _make_item(1)
+    _with_background_block(item, "ar", "Context", "Not translated?")
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 10, language="ar"))
+
+    assert "\n\u2066Not translated?\u2069\n" in result
+    assert "**\u2066Context\u2069:** \u2066Not translated?\u2069" in result
+
+
+@pytest.mark.parametrize("language", ["en", "zh", "ru", "fr", "pa", "si"])
+def test_ltr_block_titles_keep_corner_brackets_without_isolation_marks(language):
+    item = _make_item(1)
+    _with_background_block(item, language, "Context", "Body.")
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 10, language=language))
+
+    assert "\u2066" not in result and "\u2069" not in result
+    assert "**「Context」** Body." in result
+
+
+def test_arabic_empty_summary_is_localized():
+    result = _run_async(DailySummarizer().generate_summary([], "2026-04-25", 10, language="ar"))
+
+    assert result.startswith("# نشرة Horizon اليومية - 2026-04-25")
+    assert "> عدد المواد المحلَّلة: 10، ولم تبلغ أيٌّ منها حدّ الأهمية." in result
+
+
+def test_arabic_digest_falls_back_to_the_default_profile_name():
+    summarizer = DailySummarizer(profile_names={"tech-news": {"default": "Tech [Daily]"}})
+    items = [_make_item(1)]
+
+    digest = _run_async(summarizer.generate_summary(items, "2026-04-25", 1, language="ar"))
+    overview = summarizer.generate_webhook_overview(items, "2026-04-25", 1, language="ar")
+
+    name = "\u2066Tech \\[Daily\\]\u2069"
+    assert f"**{name}**" in digest
+    assert f"## {name}\n" in digest
+    assert f"**{name}**" in overview
+
+
+def test_profile_name_matches_equivalent_language_tags():
+    summarizer = DailySummarizer(profile_names={"news": {"ur-Latn": "Khabrein"}})
+    assert summarizer.profile_name("news", "UR_latn") == "Khabrein"
+
+
+@pytest.mark.parametrize("language", LABELS)
+def test_digest_labels_render(language):
+    for template in LABELS[language].values():
+        assert template.format(
+            dt=datetime(2026, 1, 2, 12, 30), date="2026-01-02",
+            title="News", total=10, selected=3, index=1,
+        )
+
+
+@pytest.mark.parametrize("language, analyzed, body", [
+    ("ru", "Среди проанализированных материалов (10) ни один не достиг порога значимости.",
+     "Сегодня нет важных новостей."),
+    ("fr", "10 éléments analysés, mais aucun n'a atteint le seuil d'importance.",
+     "Aucune évolution importante aujourd'hui."),
+], ids=["ru", "fr"])
+def test_localized_empty_summary(language, analyzed, body):
+    result = _run_async(DailySummarizer().generate_summary([], "2026-04-25", 10, language))
+    assert analyzed in result
+    assert body in result
+
+
+@pytest.mark.parametrize("language, selected, details, position", [
+    ("ru", "Отобрано 1 из 10 материалов.",
+     "Подробности будут отправлены отдельными сообщениями.", "Материал 1/1"),
+    ("fr", "Éléments importants sélectionnés : 1 sur 10 éléments récupérés.",
+     "Les détails vous seront envoyés élément par élément", "Élément 1/1"),
+    ("si", "ලබාගත් අයිතම 10 අතරින් වැදගත් අයිතම 1 ක් තෝරා ගන්නා ලදී.",
+     "ඔබට උනන්දු මාතෘකා පමණක් කියවිය හැකි වන පරිදි", "අයිතමය 1/1"),
+], ids=["ru", "fr", "si"])
+def test_localized_webhook_overview_and_item(language, selected, details, position):
+    summarizer = DailySummarizer()
+    item = _make_item(1)
+    overview = summarizer.generate_webhook_overview([item], "2026-04-25", 10, language)
+    detail = summarizer.generate_webhook_item(item, language, index=1, total=1)
+    assert f"> {selected}" in overview
+    assert details in overview
+    assert detail.startswith(f"{position}\n\n")
 
 
 def test_generate_summary_groups_items_by_profile_with_heading_hierarchy():
@@ -370,6 +570,27 @@ def test_generate_empty_summary_zh_uses_localized_analyzed_line():
     assert "Analyzed 10 items" not in result
 
 
+def test_generate_summary_keeps_only_characters_allowed_in_feeds():
+    bad = "set \x08eta\x1b\ufffe\ud83d\x0c🦊 ok"
+    item = _make_item(1)
+    item.author = bad
+    item.processing.analysis.tags = [bad]
+    item.processing.artifacts["en"] = ContentArtifact(
+        language="en",
+        title=bad,
+        blocks=[
+            ContentBlock(id="summary", title="Summary", content=bad, primary=True),
+            ContentBlock(id="background", title=bad, content=bad),
+        ],
+        sources=[ArtifactSource(id="ref-1", title=bad, url="https://example.com/ref")],
+    )
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert result.count("set eta 🦊 ok") >= 6
+    assert ElementTree.fromstring(f"<p>{html.escape(result)}</p>").text == result
+
+
 def test_generate_summary_escapes_untrusted_text_in_all_output_contexts():
     summarizer = DailySummarizer()
     item = _make_item(1)
@@ -424,6 +645,119 @@ def test_generate_summary_escapes_untrusted_text_in_all_output_contexts():
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in result
 
 
+def test_tags_show_literally_inside_their_code_spans():
+    summarizer = DailySummarizer()
+    item = _make_item(1)
+    item.processing.analysis.tags = [
+        "C#", "AI_agents", "[]", "[ ] `", "F#\n(beta)", "Vec<T>", "a`[x](https://evil.example)", "ends\\", "last",
+        "R&amp;D", "AI\\_tools", "&lt;b&gt;", "&#96;x",
+    ]
+
+    result = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
+
+    tags_line = next(line for line in result.splitlines() if "#AI" in line)
+    assert tags_line.endswith(
+        ": `#C#`, `#AI_agents`, `#F# (beta)`, `#Vec‹T›`, `#ax(https://evil.example)`, `#ends\\`, `#last`, "
+        "`#R&D`, `#AI_tools`, `#‹b›`, `#x`"
+    )
+
+
+@pytest.mark.parametrize("localized", [False, True])
+def test_multiline_titles_keep_links_across_outputs(localized):
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    if not localized:
+        item.processing.artifacts.clear()
+    source = item.processing.artifacts.get("en", item)
+    source.title = "New framework\n\tintroduces an API"
+    body = "Release notes.\n\nSecond paragraph."
+    if localized:
+        source.blocks[0].content = body
+    else:
+        item.processing.analysis.summary = body
+
+    summarizer = DailySummarizer()
+    digest = _run_async(summarizer.generate_summary([item], "2026-04-25", 1, language="en"))
+    overview = summarizer.generate_webhook_overview([item], "2026-04-25", 1, language="en")
+    detail = summarizer.generate_webhook_item(item, "en", 1, 1)
+    html_body = _render_email_markdown(_prepare_email_markdown(clean_app_summary_markdown(digest)))
+    link = BeautifulSoup(html_body, "html.parser").select_one("h3 a")
+
+    title = "New framework introduces an API"
+    assert link and (link.get_text(), link["href"]) == (title, str(item.url))
+    assert f"[{title}](#item-tech-news-1)" in digest and body in digest
+    assert f"[{title}]({item.url})" in overview
+    assert f"## [{title}]({item.url})" in detail
+    assert source.title == "New framework\n\tintroduces an API"
+
+
+def test_email_shows_the_same_tags_as_the_markdown():
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    item.processing.analysis.tags = ["R&amp;D", "a\\*b", "C#", "ends\\", "AT&T"]
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+    tags_line = next(line for line in result.splitlines() if "#C#" in line)
+
+    soup = BeautifulSoup(_render_email_markdown(_prepare_email_markdown(tags_line)), "html.parser")
+
+    assert [code.get_text() for code in soup.find_all("code")] == ["#R&D", "#a*b", "#C#", "#ends\\", "#AT&T"]
+    assert tags_line.endswith("`#R&D`, `#a*b`, `#C#`, `#ends\\`, `#AT&T`")
+
+
+@pytest.mark.parametrize("tag", [
+    "R&amp;amp;D", "a\\\\*b", "&#92;*", "a\\\\|b", "&amp;lt;b&amp;gt;", "&amp;#96;x", "&[amp;", "&amp", "x\\\\\\`y",
+])
+def test_email_reads_a_doubly_encoded_tag_like_the_markdown(tag):
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    item.processing.analysis.tags = [tag, "end"]
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+    tags_line = next(line for line in result.splitlines() if "#end" in line)
+
+    soup = BeautifulSoup(_render_email_markdown(_prepare_email_markdown(tags_line)), "html.parser")
+
+    assert [code.get_text() for code in soup.find_all("code")] == re.findall(r"`([^`]*)`", tags_line)
+
+
+def test_arabic_tags_line_isolates_each_tag_after_its_code_span():
+    """The tag sanitizer strips direction marks, so the isolate has to wrap the finished code span."""
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    _with_background_block(item, "ar", "الخلفية", "وصف الخبر.")
+    item.processing.analysis.tags = ["C#", "الذكاء_الاصطناعي"]
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1, language="ar"))
+    tags_line = next(line for line in result.splitlines() if "#C#" in line)
+
+    assert tags_line == "**الوسوم**: \u2068`#C#`\u2069، \u2068`#الذكاء_الاصطناعي`\u2069"
+    soup = BeautifulSoup(_render_email_markdown(_prepare_email_markdown(tags_line)), "html.parser")
+    assert [code.get_text() for code in soup.find_all("code")] == ["#C#", "#الذكاء_الاصطناعي"]
+
+
+def test_tags_carry_no_invisible_controls():
+    item = _make_item(1)
+    item.processing.analysis.tags = [
+        "&#8238;spoof", "a&#8207;b\u2069", "bel\x07l", "F#\n(beta)", "zero\u200bwidth", "&#65279;", "می\u200cشود",
+    ]
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert "**Tags**: `#spoof`, `#ab`, `#bell`, `#F# (beta)`, `#zerowidth`, `#می\u200cشود`" in result
+
+
+def test_tags_line_is_omitted_when_no_tag_survives():
+    item = _make_item(1)
+    item.processing.analysis.tags = ["[]", "[ ] `", "  "]
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert "**Tags**" not in result
+
+
 def test_generate_summary_rejects_unsafe_urls_and_quote_injection():
     summarizer = DailySummarizer()
     item = _make_item(1)
@@ -452,20 +786,140 @@ def test_generate_summary_rejects_unsafe_urls_and_quote_injection():
     assert '<script>' not in result
 
 
-def test_generate_summary_preserves_normal_http_links():
+def test_summary_preserves_http_links_and_lists_each_reference_url_once():
     summarizer = DailySummarizer()
     item = _make_item(1)
     item.metadata["discussion_url"] = "https://example.com/discuss?id=1#comments"
-    item.processing.artifacts["en"].sources = [
-        ArtifactSource(
-            id="useful",
-            title="Useful reference",
-            url="https://docs.example.com/path?q=one&lang=en",
-        )
+    url = "https://docs.example.com/path?q=one&lang=en"
+    artifact = item.processing.artifacts["en"]
+    artifact.blocks = [
+        ContentBlock(id="background", title="Background", content="Context.", source_refs=["a"]),
+        ContentBlock(id="impact", title="Impact", content="Effect.", source_refs=["b", "c"]),
+    ]
+    artifact.sources = [
+        ArtifactSource(id="a", title="Useful reference", url=url),
+        ArtifactSource(id="b", title="Duplicate", url=url),
+        ArtifactSource(id="c", title="Other", url="https://docs.example.com/path?q=two"),
     ]
 
     result = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
 
     assert "[Important Item 1](https://example.com/items/1)" in result
     assert "[Discussion](https://example.com/discuss?id=1#comments)" in result
-    assert 'href="https://docs.example.com/path?q=one&amp;lang=en"' in result
+    assert re.findall(r'<li><a href="([^"]+)">([^<]+)</a></li>', result) == [
+        ("https://docs.example.com/path?q=one&amp;lang=en", "Useful reference"),
+        ("https://docs.example.com/path?q=two", "Other"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["2026. A big year.", "1. Install\n2. Run", "   10. Indented", "- dash", "+ plus"],
+)
+def test_escape_markdown_keeps_line_start_markers_literal(text):
+    rendered = markdown.markdown(_escape_markdown(text))
+
+    soup = BeautifulSoup(rendered, "html.parser")
+    assert soup.find(["ol", "ul"]) is None
+    assert soup.get_text() == text.lstrip()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "OpenAI's \"open\" model isn't small",
+        "R&D <b>isn't</b> free",
+        "Type &#x27; or &quot; in HTML",
+        "\"><img src=x onerror='alert(1)'>",
+    ],
+)
+def test_escape_markdown_keeps_quotes_plain_and_html_literal(text):
+    escaped = _escape_markdown(text)
+
+    assert escaped.count("'") == text.count("'")
+    assert escaped.count('"') == text.count('"')
+    soup = BeautifulSoup(markdown.markdown(escaped), "html.parser")
+    assert soup.find(["b", "img"]) is None
+    assert soup.get_text() == text
+
+
+def test_digest_and_webhook_messages_show_plain_quotes():
+    item = _make_item(1)
+    artifact = item.processing.artifacts["en"]
+    artifact.title = "OpenAI's \"R&D\" model"
+    artifact.blocks[0].content = "It isn't small."
+    summarizer = DailySummarizer()
+
+    digest = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
+    overview = summarizer.generate_webhook_overview([item], "2026-04-25", 1)
+    detail = summarizer.generate_webhook_item(item, language="en", index=1, total=1)
+
+    for output in (digest, overview, detail):
+        assert "[OpenAI's \"R&amp;D\" model](" in output
+    for output in (digest, detail):
+        assert "It isn't small." in output
+
+
+def test_cleaned_summary_has_no_links_to_the_anchors_it_removes():
+    item = _make_item(1)
+    item.processing.artifacts["en"].title = "[Release] Python 3.14"
+    summarizer = DailySummarizer(profile_names={"tech-news": {"default": "Tech News"}})
+    summary = _run_async(
+        summarizer.generate_summary([item], date="2026-04-25", total_fetched=1, language="en")
+    )
+    assert "](#item-tech-news-1)" in summary
+
+    cleaned = BeautifulSoup(markdown.markdown(clean_app_summary_markdown(summary)), "html.parser")
+
+    assert [link["href"] for link in cleaned.find_all("a")] == ["https://example.com/items/1"]
+    assert "1. [Release] Python 3.14" in cleaned.get_text()
+
+
+def test_cleaning_leaves_links_written_in_an_article_alone():
+    text = "Write `[text](#item-1)` for a link, or:\n\n```md\n1. [text](#item-2)\n```"
+
+    assert clean_app_summary_markdown(text) == text
+
+
+def test_sinhala_has_every_label_without_english_fallback():
+    assert "si" in LABELS
+    assert set(LABELS["si"]) == set(LABELS["en"])
+    for key in ("header", "source", "background", "discussion", "references", "tags",
+                "card_digest_label", "card_read_text", "empty_body"):
+        assert LABELS["si"][key] != LABELS["en"][key], key
+
+
+def test_sinhala_empty_summary_is_localized():
+    result = _run_async(DailySummarizer().generate_summary([], "2026-04-25", 10, language="si"))
+
+    assert result.startswith(f"# {LABELS['si']['header']} - 2026-04-25")
+    assert LABELS["si"]["empty_analyzed"].format(total=10) in result
+    assert "Horizon Daily" not in result
+
+
+def test_every_builtin_profile_names_itself_in_every_localized_language():
+    profiles = ProfileRegistry.load(Path(__file__).resolve().parents[1] / "profiles", "tech-news")
+    languages = set(LABELS) - {"en"}
+
+    for profile_id, names in profiles.names.items():
+        assert languages <= set(names), (profile_id, languages - set(names))
+
+
+@pytest.mark.parametrize("language, expected", [
+    ("fr-CA", "Actualités"), ("AR_sa", "أخبار"), ("fr-CH", "Nouvelles suisses"),
+    ("zh-TW", "News"), ("ar-Latn", "News"), ("de-AT", "News"), ("en-GB", "News"),
+])
+def test_profile_heading_follows_the_regional_labels(language, expected):
+    names = {
+        "default": "News", "en": "English news", "zh": "新闻", "ar": "أخبار", "fr": "Actualités",
+        "fr-CH": "Nouvelles suisses", "de": "Nachrichten",
+    }
+    assert DailySummarizer(profile_names={"news": names}).profile_name("news", language) == expected
+
+
+def test_sinhala_summary_uses_the_localized_profile_heading(localized_summarizer):
+    result = _run_async(localized_summarizer.generate_summary([_make_item(1)], "2026-04-25", 10, language="si"))
+
+    assert "## තාක්ෂණ පුවත්\n" in result
+    assert "Technology News" not in result
+    assert LABELS["si"]["selected_items"].format(total=10, selected=1) in result

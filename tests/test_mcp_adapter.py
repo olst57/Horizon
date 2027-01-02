@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -10,12 +11,22 @@ import pytest
 from src.mcp.horizon_adapter import (
     _load_mcp_secrets,
     apply_source_filter,
+    dicts_to_items,
     get_enabled_sources,
+    items_to_dicts,
     load_config,
     resolve_config_path,
     resolve_horizon_path,
 )
-from src.models import AIProvider, Config, SOURCE_REGISTRY, SourceType
+from src.models import (
+    AIProvider,
+    Comment,
+    Config,
+    ContentItem,
+    RETIRED_SOURCE_TYPES,
+    SOURCE_REGISTRY,
+    SourceType,
+)
 from src.mcp.errors import HorizonMcpError
 from src.mcp.service import HorizonPipelineService
 
@@ -31,7 +42,7 @@ def test_workspace_supplies_data_and_environment_without_loading_code(tmp_path, 
     (tmp_path / "src/models.py").write_text("raise RuntimeError('workspace code must not load')")
     (tmp_path / ".env").write_text("HORIZON_TEST_BASE=https://example.com/v1\n")
     monkeypatch.delenv("HORIZON_TEST_BASE", raising=False)
-    monkeypatch.setattr("src.mcp.horizon_adapter._load_mcp_secrets", lambda *args, **kwargs: None)
+    monkeypatch.setattr("src.mcp.horizon_adapter._load_mcp_secrets", lambda *args: {})
     (tmp_path / "config.json").write_text(json.dumps({
         "ai": {"provider": "openai", "model": "test", "api_key_env": "UNUSED_KEY",
                "base_url": "${HORIZON_TEST_BASE}"},
@@ -43,6 +54,7 @@ def test_workspace_supplies_data_and_environment_without_loading_code(tmp_path, 
 
     assert type(ctx.config) is Config
     assert ctx.config.ai.base_url == "https://example.com/v1"
+    assert "HORIZON_TEST_BASE" not in os.environ
     assert ctx.horizon_path == tmp_path
     assert sys.path == before
 
@@ -82,11 +94,11 @@ def test_load_mcp_secrets_loads_generic_env_keys(tmp_path: Path, monkeypatch) ->
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("CUSTOM_TOKEN", raising=False)
 
-    _load_mcp_secrets(repo_root, override=False)
-
-    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-test"
-    assert os.environ["CUSTOM_TOKEN"] == "token-123"
-    assert "lowercase" not in os.environ
+    assert _load_mcp_secrets(repo_root) == {
+        "ANTHROPIC_API_KEY": "sk-ant-test", "CUSTOM_TOKEN": "token-123",
+    }
+    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert "CUSTOM_TOKEN" not in os.environ
 
 
 def test_load_config_expands_env_vars(tmp_path: Path, monkeypatch) -> None:
@@ -158,7 +170,24 @@ def test_apply_source_filter_handles_twitter_and_openbb() -> None:
 
 
 def test_mcp_source_registry_covers_model_source_types() -> None:
-    assert set(SOURCE_REGISTRY) == {source.value for source in SourceType}
+    assert set(SOURCE_REGISTRY) == {
+        source.value for source in SourceType
+    } - RETIRED_SOURCE_TYPES
+
+
+def test_source_reporting_ignores_enabled_sources_without_targets() -> None:
+    config = Config.model_validate({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "KEY"},
+        "sources": {
+            "reddit": {"users": [{"username": "alice", "enabled": False}]},
+            "twitter": {"keywords": [" "]},
+            "openbb": {"watchlists": [{"name": "empty"}]},
+            "gdelt": {"enabled": True, "query": " "},
+        },
+    })
+
+    assert get_enabled_sources(config) == ["hackernews"]
+    assert apply_source_filter(config, None)[1] == ["hackernews"]
 
 
 def test_mcp_filter_and_reporting_support_every_registered_source() -> None:
@@ -174,6 +203,8 @@ def test_mcp_filter_and_reporting_support_every_registered_source() -> None:
                 "reddit": {"enabled": True, "subreddits": [{"subreddit": "python"}]},
                 "telegram": {"enabled": True, "channels": [{"channel": "updates"}]},
                 "twitter": {"enabled": True, "users": ["openai"]},
+                "bluesky": {"enabled": True, "users": [{"handle": "bsky.app"}]},
+                "mastodon": {"enabled": True, "accounts": [{"acct": "alice"}]},
                 "openbb": {"enabled": True, "watchlists": [{"name": "tech", "symbols": ["NVDA"]}]},
                 "ossinsight": {"enabled": True},
                 "gdelt": {"enabled": True},
@@ -192,3 +223,71 @@ def test_mcp_filter_and_reporting_support_every_registered_source() -> None:
     _, chosen, unknown = apply_source_filter(config, ["google_news", "invalid"])
     assert chosen == ["google_news"]
     assert unknown == ["invalid"]
+
+
+def test_mcp_item_round_trip_keeps_typed_comments_and_body_separate() -> None:
+    item = ContentItem(
+        id="reddit:subreddit:p1",
+        source_type=SourceType.REDDIT,
+        title="A post",
+        url="https://example.com/post",
+        content="Post body only",
+        comments=[
+            Comment(
+                text="A Reddit reply",
+                author="alice",
+                score=10,
+                source_type=SourceType.REDDIT,
+            ),
+            Comment(
+                text="A Twitter reply",
+                author="bob",
+                score=5,
+                replies=2,
+                source_type=SourceType.TWITTER,
+            ),
+        ],
+        published_at=datetime(2026, 4, 26, 12, 0, tzinfo=timezone.utc),
+    )
+
+    payload = items_to_dicts([item])
+    restored = dicts_to_items(payload)
+
+    assert payload[0]["content"] == "Post body only"
+    assert payload[0]["comments"] == [
+        {
+            "text": "A Reddit reply",
+            "author": "alice",
+            "score": 10,
+            "replies": None,
+            "source_type": "reddit",
+        },
+        {
+            "text": "A Twitter reply",
+            "author": "bob",
+            "score": 5,
+            "replies": 2,
+            "source_type": "twitter",
+        },
+    ]
+    assert restored == [item]
+
+
+def test_mcp_legacy_payload_defaults_comments_and_does_not_migrate_inline_text() -> None:
+    legacy_content = "Old body\n\n--- Top Comments ---\n\n[alice]: legacy inline reply"
+    payload = [
+        {
+            "id": "rss:feed:legacy",
+            "source_type": "rss",
+            "title": "Legacy item",
+            "url": "https://example.com/legacy",
+            "content": legacy_content,
+            "published_at": "2026-04-26T12:00:00Z",
+        }
+    ]
+
+    restored = dicts_to_items(payload)
+
+    assert len(restored) == 1
+    assert restored[0].content == legacy_content
+    assert restored[0].comments == []

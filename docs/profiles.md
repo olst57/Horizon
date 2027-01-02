@@ -22,6 +22,8 @@ rather than process the item with all of them.
 | `tech-blog` | Engineering deep dives, tutorials, investigations, and retrospectives | Background, solution, and takeaways |
 | `finance-news` | Markets, macroeconomics, company finance, and economically material policy | Summary and background; direct impact when useful |
 | `ai-creator` | AI developments with potential for content creation | Summary; timely hooks, content angles, and community discussion when useful |
+| `flightsim-news` | Consumer flight simulation: simulators, add-ons, hardware, online networks, and their communities | Concrete changes and necessary background, with what it means for simmers and community discussion when useful |
+| `science-news` | Studies, preprints, clinical trials, space missions, research integrity, and science policy | Findings in plain language and necessary background, with the strength and limits of the evidence and community discussion when useful |
 
 Start with a built-in profile, then adjust its prompts or blocks to match your reading needs.
 
@@ -232,7 +234,7 @@ Routing follows these rules:
 All source types support profile routing. For sources with nested entries, put
 `profile` on the item-producing configuration, such as a GitHub entry, RSS feed,
 Reddit subreddit or user, or OpenBB watchlist. Top-level single configurations,
-such as Hacker News, Twitter, OSS Insight, GDELT, and Google News, carry the
+such as Hacker News, Twitter, GDELT, and Google News, carry the
 field directly.
 
 ## Analysis
@@ -253,12 +255,17 @@ Filtering is a user preference configured by profile ID under
   "processing": {
     "profile_settings": {
       "tech-news": {
-        "threshold": 8.0
+        "threshold": 8.0,
+        "filters": {"exclude_keywords": ["giveaway"]}
       }
     }
   }
 }
 ```
+
+`filters` adds [pre-scoring exclusions](configuration.md#filtering)
+to the global `collection.filters` rules. Use `exclude_keywords`, `exclude_domains`
+or `exclude_authors` to skip scoring unwanted items in this profile only.
 
 `threshold` must be between 0 and 10. Horizon keeps items whose analysis score
 is greater than or equal to that threshold. Set it to `null` or omit settings for
@@ -287,8 +294,30 @@ blocks with tools, the prompt asks the model to use a tool unless the source
 already provides enough evidence. A search is not guaranteed; tool failures do
 not make a required block optional.
 
-Search-backed statements cite tool results through source references. Horizon
-rejects references that were not returned by a tool call.
+For profiles with tools, Horizon plans and runs searches once per item, shared
+across languages. Each language gets one generation request for all its blocks,
+even when a search returns nothing. The model sees the combined evidence, labeled
+by destination block. It must use each result only in that block. Horizon checks
+the citation IDs against the results for that block, not the truth of the prose.
+Invalid output gets one correction attempt without repeating the searches.
+Invalid search arguments also get one correction attempt, before any search runs.
+
+The profile and output contract stay in the system message. The article,
+comments and tool results form a shared user-message prefix, followed by the
+target language. This lets providers with automatic prefix caching reuse input
+across languages; cache hits and billing depend on the provider.
+
+### Web search timeouts
+
+`web_search` runs each search in a child process (`src/processing/_web_search_worker.py`)
+bounded by `HORIZON_WEB_SEARCH_TIMEOUT` (default `60` seconds) plus a short kill-and-reap
+grace (`HORIZON_WEB_SEARCH_KILL_GRACE`, default `5` seconds). A stalled or timed-out
+lookup is killed and returns no results so enrichment can continue with the source
+material. Running `DDGS` in child processes also isolates `primp` client and logger
+threads from the parent process, so a `primp` deadlock or timeout cannot leave worker
+threads running inside the main process after `asyncio.wait_for` returns. The shell
+`timeout` command (`HORIZON_RUN_TIMEOUT_SEC` in `scripts/daily-run.sh`, default `3600`
+seconds) remains as an outer guard for whole-run hangs unrelated to `web_search`.
 
 ### Historical news search
 
@@ -314,11 +343,14 @@ Tool arguments:
   It returns at most three candidates, each with a dated title, original URL,
   archive filename, and up to 500 characters of the main summary.
 - Results exclude the current URL and collapse repeated links, including
-  translations and fragment/trailing-slash variants. Earlier background,
+  translations and fragment, trailing-slash, and tracking-parameter variants. Earlier background,
   historical callbacks, comments, and reference lists are not indexed as evidence.
-- Tokenization uses Latin words and overlapping two-character Chinese tokens.
-  It can match Chinese phrases without an extra segmenter, but does not infer
-  synonyms or cross-language equivalence. No matching terms means no results.
+- Tokenization keeps vowel signs and other combining marks within Devanagari
+  and Bengali words. It uses whole words for most scripts and overlapping
+  two-character tokens for Chinese, Japanese, and Korean. It can match phrases
+  in these three languages without an extra
+  segmenter, but does not infer word forms, synonyms, or cross-language
+  equivalence. No matching terms means no results.
 
 The built-in `tech-news` profile uses history in its existing `background` block.
 Its prompt requires a direct predecessor, follow-up, or concrete change, limits
@@ -376,7 +408,9 @@ where different treatments of the same subject should remain separate:
 Topic deduplication runs within each resolved profile. Disabling it does not
 disable the orchestrator's earlier URL deduplication: items with the same
 normalized URL and requested profile or candidate list are still merged before
-analysis. Different requested routes stay separate at that stage; individual
+analysis. For arXiv, abstract, HTML and PDF links with the same identifier count
+as one URL. A link to a specific version stays distinct from a link to the latest
+version. Different requested routes stay separate at that stage; individual
 scrapers may also deduplicate their results before routing.
 
 ## Localized Output
@@ -387,6 +421,9 @@ with:
 - a title;
 - the profile's required and applicable optional section blocks; and
 - cited external sources referenced by those blocks.
+
+If one language fails for a story, the story still appears in the digests of the
+other languages.
 
 Artifacts generated for `zh` are normalized to Simplified Chinese before they
 are stored and rendered, including older artifacts read during rendering.

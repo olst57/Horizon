@@ -10,15 +10,16 @@ from typing import Any, Awaitable, Callable
 from mcp.server.fastmcp import FastMCP
 from rich.console import Console
 
-from .._cli import add_log_level_argument
-from ..logging_config import configure_logging
+from ..cli.arguments import add_log_level_argument
+from ..cli.logging import configure_logging
 from .errors import HorizonMcpError
+from .horizon_adapter import ServerWorkspace
 from .service import HorizonPipelineService
 
 
 console = Console(stderr=True)
 mcp = FastMCP(name="horizon-mcp")
-service = HorizonPipelineService(console=console)
+service = HorizonPipelineService(console=console, server_workspace=ServerWorkspace.from_environment())
 
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
 METRICS: dict[str, Any] = {
@@ -51,10 +52,11 @@ def _err(tool: str, error: Exception, duration_ms: float | None = None) -> dict[
     if isinstance(error, HorizonMcpError):
         code = error.code
         message = error.message
-        details = error.details
+        # Validation diagnostics can contain the expanded input. Keep them local.
+        details = None if code in {"HZ_CONFIG_INVALID", "HZ_SECRETS_INVALID"} else error.details
     else:
         code = "HZ_INTERNAL_ERROR"
-        message = str(error)
+        message = "Operation failed. Check the local MCP server diagnostics."
         details = None
 
     payload = {
@@ -169,13 +171,13 @@ async def hz_validate_config(
 
 @mcp.tool()
 async def hz_fetch_items(
-    hours: int = 24,
+    hours: int | None = None,
     run_id: str | None = None,
     horizon_path: str | None = None,
     config_path: str | None = None,
     sources: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fetch and deduplicate content into the raw stage."""
+    """Fetch and deduplicate content into the raw stage. Omit hours to use the configured collection window."""
 
     return await _run_tool(
         "hz_fetch_items",
@@ -256,13 +258,13 @@ async def hz_enrich_items(
 @mcp.tool()
 async def hz_generate_summary(
     run_id: str,
-    language: str = "zh",
+    language: str | None = None,
     source_stage: str | None = None,
     horizon_path: str | None = None,
     config_path: str | None = None,
     save_to_horizon_data: bool = False,
 ) -> dict[str, Any]:
-    """Generate a markdown summary from a stage."""
+    """Generate a Markdown summary. Omit language to use the first configured AI language."""
 
     return await _run_tool(
         "hz_generate_summary",
@@ -279,7 +281,7 @@ async def hz_generate_summary(
 
 @mcp.tool()
 async def hz_run_pipeline(
-    hours: int = 24,
+    hours: int | None = None,
     languages: list[str] | None = None,
     threshold: float | None = None,
     horizon_path: str | None = None,
@@ -289,7 +291,7 @@ async def hz_run_pipeline(
     topic_dedup: bool = True,
     save_to_horizon_data: bool = False,
 ) -> dict[str, Any]:
-    """Run fetch -> score -> filter -> enrich -> summarize in one call."""
+    """Run fetch -> score -> filter -> enrich -> summarize. Omit hours to use the configured collection window."""
 
     return await _run_tool(
         "hz_run_pipeline",
@@ -331,8 +333,8 @@ def hz_get_run_stage(run_id: str, stage: str, max_items: int = 200) -> dict[str,
 
 
 @mcp.tool()
-def hz_get_run_summary(run_id: str, language: str = "zh") -> dict[str, Any]:
-    """Read a generated run summary."""
+def hz_get_run_summary(run_id: str, language: str | None = None) -> dict[str, Any]:
+    """Read a run summary, defaulting to the most recently generated language."""
 
     return _run_sync_tool(
         "hz_get_run_summary", lambda: service.get_run_summary(run_id=run_id, language=language)
@@ -349,7 +351,7 @@ def hz_get_metrics() -> dict[str, Any]:
 @mcp.tool()
 async def hz_send_webhook(
     date: str,
-    language: str = "zh",
+    language: str | None = None,
     important_items: int = 0,
     all_items: int = 0,
     result: str = "success",
@@ -359,6 +361,7 @@ async def hz_send_webhook(
 ) -> dict[str, Any]:
     """Send a webhook notification with the given variables.
 
+    Omit language to use the first configured AI language.
     Uses the webhook URL (from environment variable), request_body template,
     and headers from the Horizon config. Template variables #{date}, #{language},
     #{important_items}, #{all_items}, #{result}, #{timestamp},
